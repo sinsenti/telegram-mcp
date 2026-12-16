@@ -25,7 +25,7 @@ Trigger identity and discovery progress commit in one SQLite transaction. Duplic
 
 Except for silent progress receipts, all integration-generated text/documents/references must pass through Application's generated-send wrapper. It persists a pending send before invoking Telegram, then records the successful message ID and confirmation in one transaction. RPC responses are parsed for the matching random-ID mapping because Telethon does not dispatch its own outgoing RPC results as ordinary updates. Sender identity and outgoing flags alone are insufficient because this integration uses the same account as the human. While a send is pending, fresh candidates wait with their original event evidence. After normal command completion, up to 100 held events are revisited in source order for groups with no unresolved sends. Confirmed generated identities are discarded, eligible human markers are admitted once through the same current-access/readiness/dedup policy, and ordinary context or edits never become tasks. This admission does not acquire execution ownership or close an active worker's connection. Listener dispatch ticks continue bounded draining, including known holds surviving restart. Status inspection remains local and does not drain holds. An uncertain send conservatively holds self-authored candidates for that group, preserving their envelopes in status instead of executing them. Ticket 14 must reconcile/release these held candidates and uncertain sends; this implementation deliberately never retries an uncertain send with a fresh identity.
 
-Silent progress receipts have an independent nonblocking journal. Their initial text contains only the observed stage, queue position and duration. It cannot issue a command. The listener saves a random ID before submission, retries only a definitely unsubmitted receipt under that identity and records a confirmed Telegram message ID before editing it. An unknown acknowledgment never triggers a replacement. Until a mapping arrives, matching replies to the exact source are excluded from task context. Results and follow-ups can proceed independently.
+Silent progress receipts have an independent nonblocking journal. Their initial text contains only the observed stage, queue position and duration. It cannot issue a command. The listener saves a random ID before submission, retries only a definitely unsubmitted or explicitly flood-rejected receipt under that identity and records a confirmed Telegram message ID before editing it. An unknown acknowledgment never triggers a replacement. Until a mapping arrives, matching replies to the exact source are excluded from task context. Results and follow-ups can proceed independently.
 
 ## Delivery limits and live acceptance
 
@@ -74,3 +74,40 @@ message ID. The listener never guesses an edit target or posts a replacement.
 Transient edit failures can recover on the next minute or reconnect. Removing
 the group retires its old receipts. Telegram phone notification behavior still
 requires a device check.
+
+### Codex commentary previews (#26)
+
+By default, the silent receipt in a monitored project topic also shows the
+latest completed, user-facing Codex commentary for that chat and turn.
+**Anyone who can read the topic may see private project details**, including
+paths, code or credentials mentioned in chat. There is no content redaction.
+Set `TELEGRAM_LIVE_PREVIEW=0` in the launch environment or `.env` for stages
+and elapsed time only. The listener, CLI and MCP server read this setting on
+startup. Unset it or use `1` to enable.
+This does not change accounts, group access or topic routing.
+
+The listener does not change the prompt. It copies commentary as plain text,
+including original languages, punctuation, indentation and literal Markdown.
+It does not forward deltas, private reasoning, raw tools or protocol events,
+or the structured final answer. A long preview ends with `…` to fit the
+4,000 UTF-16 unit budget including the header; it never creates extra messages.
+Codex may skip commentary or finish before a preview appears.
+
+Previously every eligible item awaited Telegram inline. Now the first can wake
+the receipt worker immediately; subsequent changes within five seconds of a
+preview edit collapse to the latest state. This is a local pacing choice, not a
+Telegram limit. It reduces RPC bursts and lets Codex completion and result files
+proceed while a preview edit is slow. Stage transitions bypass batching, **not**
+Telegram flood waits. Those suspend all progress RPCs until the saved deadline,
+even after reconnect or restart. If Telegram explicitly rejects the first send
+with a flood wait, the listener can retry it with the original random ID after
+the wait. A timeout is not proof of rejection and never enables a resend.
+Results use separate sends and remain subject
+to Telegram's own limits. The worker retries on refresh, not at a guaranteed time.
+
+This is a persistent message, not a live draft. Terminal edits remove the line
+when possible. Deletion retires the receipt; access loss may leave its last text
+visible. A reconnect in the same dispatch can show the latest commentary; a new
+process does not replay commentary. Receipt IDs are excluded from captured task
+context, not from Telegram history or Codex's own conversation. See the
+[provider checks and phone checklist](research/live-text-preview.md).

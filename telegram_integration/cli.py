@@ -8,7 +8,7 @@ from pathlib import Path
 import sys
 import qrcode
 from dotenv import dotenv_values
-from telethon import TelegramClient
+from .progress_client import TelegramClient
 from telethon.errors import PasswordHashInvalidError, RPCError, SessionPasswordNeededError
 from .application import Application
 from .codex import CodexAppServer
@@ -93,7 +93,8 @@ async def run(args):
         if args.mode=='folders':
             print(json.dumps(await adapter.folders(),ensure_ascii=False))
             return
-        app=Application(local/'state.sqlite',local/'tasks',adapter,CodexAppServer(),catalog=CodexProjectCatalog())
+        app=Application(local/'state.sqlite',local/'tasks',adapter,CodexAppServer(),catalog=CodexProjectCatalog(),
+                        live_preview=config.get('TELEGRAM_LIVE_PREVIEW', '1') == '1')
         if args.mode=='mcp':
             await serve(app,sys.stdin,sys.stdout)
         else:

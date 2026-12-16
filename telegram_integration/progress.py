@@ -2,28 +2,25 @@
 import asyncio
 import inspect
 from contextlib import asynccontextmanager
-import re
 import secrets
 import time
 
-from .contracts import MissingMessage
+from telethon.errors import FloodError
+
+from .authorization import setting
+from .contracts import MissingMessage, TELEGRAM_TEXT_BYTES
+from .progress_client import progress_rpc
 
 
-# Render complete plain prose only. Withhold the entire update on markers of
-# structured results, commands, paths, credentials or raw diagnostics.
-_UNSAFE = re.compile(
-    r"[^\w\s.,!?()'’“”–—…-]|\w{32}|\d{7}|\b(?:sk-|gh[pousr]_|github_pat_)"
-    r"|(?:token|secret|password|passwd|credential|bearer|authorization|cookie|"
-    r"(?:api|private|access)[ _-]?key|traceback|exception|\w+Error\b|stderr|stdout)",
-    re.IGNORECASE,
-)
-
-
-def _safe_prose(text):
-    # Leave room for the stage and duration even for supplementary characters.
-    return (isinstance(text, str) and 0 < len(text) <= 2000 and text.strip()
-            and all(c.isprintable() or c == '\n' for c in text)
-            and not _UNSAFE.search(text))
+def _receipt(header, preview):
+    if not preview:
+        return header
+    # Include the stage, elapsed time and newline in the same Telegram budget.
+    raw = (header + '\n' + preview).encode('utf-16-le', errors='replace')
+    if len(raw) <= TELEGRAM_TEXT_BYTES:
+        return raw.decode('utf-16-le')
+    # Drop a dangling high surrogate if the last character straddles the cut.
+    return raw[:TELEGRAM_TEXT_BYTES - 2].decode('utf-16-le', errors='ignore') + '…'
 
 
 class Progress:
@@ -33,6 +30,9 @@ class Progress:
         # Absence means uncertain for legacy unacknowledged sends.
         app.db.execute("CREATE TABLE IF NOT EXISTS prepared_receipts (sequence INTEGER PRIMARY KEY)")
         self.preview = None
+        self.wake = asyncio.Event()
+        self.next_preview_edit_at = 0
+        self.flush_at = None
         self.refreshing = False
         app.db.execute("""
             CREATE TABLE IF NOT EXISTS request_progress (
@@ -75,13 +75,26 @@ class Progress:
             yield
             return
 
+        stopping = False
+
         async def tick():
-            while True:
+            while not stopping:
                 due = self.app.db.execute("""
                     SELECT MIN(changed) FROM request_progress JOIN trigger_requests USING(sequence)
                     WHERE status IN ('pending', 'running') AND NOT retired
                 """).fetchone()[0]
-                await asyncio.sleep(max(1, due + 60 - time.time()) if due else 60)
+                delay = max(1, due + 60 - time.time()) if due else 60
+                if self.flush_at is not None:
+                    delay = min(delay, max(0, self.flush_at - time.time()))
+                try:
+                    async with asyncio.timeout(delay):
+                        await self.wake.wait()
+                except TimeoutError:
+                    pass
+                self.wake.clear()
+                if stopping:
+                    return
+                self.flush_at = None
                 await self.refresh()
 
         timer = asyncio.create_task(tick())
@@ -89,12 +102,19 @@ class Progress:
             yield
         finally:
             self.preview = None
-            timer.cancel()
+            # Drain a submitted edit (including any flood response) before a
+            # terminal refresh. Result delivery has already run independently.
+            stopping = True
+            self.wake.set()
             await asyncio.gather(timer, return_exceptions=True)
+            self.wake.clear()
+            self.next_preview_edit_at = 0
+            self.flush_at = None
 
     async def commentary(self, request_id, turn_id, text):
-        self.preview = (request_id, turn_id, text) if _safe_prose(text) else None
-        await self.refresh()
+        # No longer prefix can fit, even if every character takes just one unit.
+        self.preview = (request_id, turn_id, text[:TELEGRAM_TEXT_BYTES // 2])
+        self.wake.set()
 
     async def refresh(self):
         app = self.app
@@ -157,23 +177,31 @@ class Progress:
                 continue
             self.retry_after.pop(seq, None)
             preview = ''
-            if stage == 'Running' and self.preview and self.preview[:2] == (request_id, turn):
+            if message is not None and stage == 'Running' and self.preview and self.preview[:2] == (request_id, turn):
                 preview = self.preview[2]
-            if previous != stage or (active and (now - changed >= 60
-                    or preview != (rendered or '').partition('\n')[2])):
+            # Compare at the old elapsed time so a clipped update doesn't cause
+            # another edit on every refresh. Re-budget when the header changes.
+            old_header = (rendered or '').partition('\n')[0]
+            preview_changed = _receipt(old_header, preview) != (rendered or '')
+            if stage == 'Running' and preview_changed and now < self.next_preview_edit_at:
+                self.flush_at = self.next_preview_edit_at
+                continue
+            if previous != stage or (active and (now - changed >= 60 or preview_changed)):
                 changed = now
                 with app.db:
                     app.db.execute("UPDATE request_progress SET stage=?, changed=?, terminal=NULL WHERE sequence=?",
                                    (stage, changed, seq))
             minutes, seconds = divmod(max(0, int(changed - started)), 60)
             duration = f'{minutes}m {seconds:02d}s' if minutes else f'{seconds}s'
-            text = f'{stage} · {duration}'
-            if preview:
-                text += '\n' + preview
+            text = _receipt(f'{stage} · {duration}', preview)
+            # Freeze terminal duration at the transition, even if delivery has to wait.
+            if now < float(setting(app.db, 'progress_flood_until') or 0):
+                continue
             if text == rendered or app.control.is_group(group) or (random_id is not None and message is None and not prepared):
                 continue
+            submitted = False
             try:
-                async with asyncio.timeout(3):
+                async with asyncio.timeout(3), progress_rpc():
                     if account != await app.telegram.self_id():
                         continue
                     await app._access(group)
@@ -195,10 +223,12 @@ class Progress:
                             """, (text, seq))
 
                         def before_rpc():
+                            nonlocal submitted
                             # A crash beyond this point may have posted a message.
                             with app.db:
                                 if not app.db.execute("DELETE FROM prepared_receipts WHERE sequence=?", (seq,)).rowcount:
                                     raise RuntimeError('Receipt was already submitted')
+                            submitted = True
 
                         send = app.telegram.send_progress
                         options = {'random_id': random_id}
@@ -210,9 +240,26 @@ class Progress:
                         self.acknowledge(random_id, message)
                     else:
                         await app.telegram.edit_progress(group, message, text)
+                        if stage == 'Running' and preview_changed:
+                            self.next_preview_edit_at = time.time() + 5
                     with app.db:
                         app.db.execute("UPDATE request_progress SET rendered=?, terminal=? WHERE sequence=?",
                                        (text, None if active else status, seq))
+            except FloodError as error:
+                # Applies to all receipts on this account, not to result delivery.
+                until = time.time() + max(1, getattr(error, 'seconds', 60))
+                with app.db:
+                    if submitted:
+                        # Telegram explicitly rejected our initial send. Reuse its
+                        # identity, never rearm a timeout or someone else's send.
+                        app.db.execute('''
+                            INSERT OR IGNORE INTO prepared_receipts
+                            SELECT sequence FROM request_progress
+                            WHERE sequence=? AND random_id=? AND message_id IS NULL AND NOT retired
+                        ''', (seq, random_id))
+                    app.db.execute("INSERT INTO settings VALUES ('progress_flood_until', ?) "
+                                   "ON CONFLICT(key) DO UPDATE SET value=max(CAST(value AS REAL), ?)",
+                                   (until, until))
             except MissingMessage:
                 with app.db:
                     app.db.execute('UPDATE request_progress SET retired=1 WHERE sequence=?', (seq,))

@@ -88,7 +88,8 @@ async def manage(local, mode, config, debug):
             child = subprocess.Popen(
                 [sys.executable, '-m', __name__, 'supervise', str(local), str(session.fileno()), str(control), str(int(debug))],
                 env={**os.environ, 'TELEGRAM_API_ID': config['TELEGRAM_API_ID'],
-                     'TELEGRAM_API_HASH': config['TELEGRAM_API_HASH']},
+                     'TELEGRAM_API_HASH': config['TELEGRAM_API_HASH'],
+                     'TELEGRAM_LIVE_PREVIEW': config.get('TELEGRAM_LIVE_PREVIEW') or '1'},
                 start_new_session=True, pass_fds=(session.fileno(), control),
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )

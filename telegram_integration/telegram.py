@@ -6,6 +6,7 @@ import secrets
 from urllib.parse import urlparse, parse_qs
 from dataclasses import replace
 from telethon import errors, utils
+from .progress_client import progress_rpc
 from telethon.tl import functions, types
 from .contracts import fits_telegram, Blocked, MissingMessage, Context, Message, Attachment, GroupMetadata, FrozenDocument
 
@@ -365,9 +366,11 @@ class TelethonAdapter:
         if observer: observer(random_id,int(identity))
         return identity
 
+    @progress_rpc()
     async def send_progress(self, group_id, message_id, text, topic_id, *, random_id, before_rpc=None):
         return await self.send_text(group_id, message_id, text, topic_id, random_id=random_id, silent=True, before_rpc=before_rpc)
 
+    @progress_rpc()
     async def edit_progress(self, group_id, message_id, text):
         peer = await self._peer(group_id)
         try:
