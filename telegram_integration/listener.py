@@ -10,6 +10,7 @@ from .application import Application
 from .catalog import CodexProjectCatalog
 from .codex import CodexAppServer
 from .telegram import TelethonAdapter
+from .health import ListenerHealth
 
 async def deliver(application, event, account_id, kind='new_message'):
     message=event.message
@@ -20,7 +21,7 @@ async def deliver(application, event, account_id, kind='new_message'):
         'edited':bool(getattr(message,'edit_date',None)),
         'forwarded':bool(getattr(message,'fwd_from',None))})
 
-async def listen(application, client, *, sync_references=True):
+async def listen(application, client, *, sync_references=True, health=None):
     account=await application.telegram.self_id()
     ready=asyncio.Event()
     async def receive(event):
@@ -39,9 +40,15 @@ async def listen(application, client, *, sync_references=True):
     client.add_event_handler(mapping,events.Raw())
     client.add_event_handler(receive,events.NewMessage())
     client.add_event_handler(edited,events.MessageEdited())
+    async def catch_up():
+        outcome=await application.handle({'action':'monitor_catch_up'})
+        if health and outcome['status']=='caught_up':
+            health.synced()
+        return outcome
     async def worker():
         while True:
             outcome=await application.handle({'action':'dispatch_pending'})
+            if health: health.activity('dispatch')
             if outcome['status'] not in ('idle','busy'):
                 print(json.dumps(outcome,ensure_ascii=False),flush=True)
             await asyncio.sleep(0.25)
@@ -49,9 +56,10 @@ async def listen(application, client, *, sync_references=True):
         while True:
             await asyncio.sleep(30)
             print(json.dumps(await application.handle({'action':'monitor_refresh'}),ensure_ascii=False),flush=True)
-            print(json.dumps(await application.handle({'action':'monitor_catch_up'}),ensure_ascii=False),flush=True)
+            print(json.dumps(await catch_up(),ensure_ascii=False),flush=True)
             if sync_references:
                 print(json.dumps(await application.handle({'action':'sync_references'}),ensure_ascii=False),flush=True)
+            if health: health.activity('refresh')
     tasks=[]
     try:
         outcome=await application.handle({'action':'monitor_enable'})
@@ -60,13 +68,16 @@ async def listen(application, client, *, sync_references=True):
             raise ValueError('Monitoring activation failed; inspect status before retrying')
         ready.set()
         await client.catch_up()
-        print(json.dumps(await application.handle({'action':'monitor_catch_up'}),ensure_ascii=False),flush=True)
+        print(json.dumps(await catch_up(),ensure_ascii=False),flush=True)
         print(json.dumps(await application.handle({'action':'recover'}),ensure_ascii=False),flush=True)
         tasks=[asyncio.create_task(worker()),asyncio.create_task(refresh())]
+        if health:
+            health.workers_started(application.codex, dispatch=tasks[0], refresh=tasks[1])
         await client.run_until_disconnected()
     finally:
         for task in tasks: task.cancel()
         await asyncio.gather(*tasks,return_exceptions=True)
+        if health: health.workers_stopped()
         client.remove_event_handler(mapping)
         client.remove_event_handler(receive)
         client.remove_event_handler(edited)
@@ -80,17 +91,23 @@ async def run(args):
         except BlockingIOError:
             raise ValueError('A listener already owns this state directory')
         client=TelegramClient(str(local/'telegram'),int(os.environ['TELEGRAM_API_ID']),os.environ['TELEGRAM_API_HASH'])
+        health=ListenerHealth(local)
+        watcher=asyncio.create_task(health.watch())
         application=None
         try:
             await client.connect()
-            if not await client.is_user_authorized():
+            authorized=await client.is_user_authorized()
+            health.connection(True,authorized)
+            if not authorized:
                 raise ValueError('Connect the Telegram account interactively before starting the listener')
             application=Application(local/'state.sqlite',local/'tasks',TelethonAdapter(client),CodexAppServer(),catalog=CodexProjectCatalog())
             if args.folder_id is not None:
                 result=await application.handle({'action':'configure','folder_id':args.folder_id})
                 if result['status']!='configured': raise ValueError(result.get('reason','Folder setup failed'))
-            await listen(application,client,sync_references=args.sync_references)
+            await listen(application,client,sync_references=args.sync_references,health=health)
         finally:
+            watcher.cancel()
+            await asyncio.gather(watcher,return_exceptions=True)
             if application: await application.close()
             await client.disconnect()
 
