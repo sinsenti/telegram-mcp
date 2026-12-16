@@ -14,6 +14,7 @@ from .application import Application
 from .codex import CodexAppServer
 from .catalog import CodexProjectCatalog
 from .telegram import TelethonAdapter
+from .diagnostics import add_log_options, show_logs
 from .transport import serve
 
 async def login_qr(client):
@@ -56,6 +57,8 @@ async def login_qr(client):
 async def run(args):
     root=Path(args.root).resolve()
     local=root/'.local'
+    if args.mode == 'logs':
+        return await show_logs(local, args)
     local.mkdir(mode=0o700,parents=True,exist_ok=True)
     local.chmod(0o700)
     config={**dotenv_values(root/'.env'), **os.environ}
@@ -96,8 +99,9 @@ async def run(args):
 def main():
     parser=argparse.ArgumentParser(description='Local Telegram/Codex manual task integration')
     parser.add_argument('--root',default='.',help='Integration repository root; test tasks are stored inside .local/tasks')
-    parser.add_argument('mode',choices=['login','login-qr','folders','command','mcp'])
+    parser.add_argument('mode',choices=['login','login-qr','folders','command','mcp','logs'])
     parser.add_argument('command',nargs='?',help='JSON command; otherwise read command from stdin')
+    add_log_options(parser)
     args=parser.parse_args()
     try:
         asyncio.run(run(args))
