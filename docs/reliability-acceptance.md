@@ -253,13 +253,24 @@ exited with attention, before automatic replacement. Running refresh first
 avoided the warning. Both workers ended active in all three trials. These
 runs do not establish OS wake behavior or live notification delivery.
 
-### Desktop baseline
+### CLI baseline with Orca running
 
-With Desktop left open, the installed CLI 0.177.4 used a disposable home
+With Orca running, the installed CLI 0.177.4 used a disposable home
 and a loopback provider. A fresh CLI process resumed C1 with the first
 answer in the second input. A separate history read confirmed T1 and T2
 completed once each. Two provider requests, zero Telegram deliveries.
-This baseline does not verify closing or quitting Desktop.
+The recorder counted Orca processes. It did not establish that a separate
+Codex Desktop application was open.
+
+### Detached launcher exit at `3b5a6bf`
+
+In a disposable workspace with offline Telegram and Codex adapters, the
+launcher exited normally while R1 was active. A second start reported
+existing ownership. The original supervisor and worker retained their
+process IDs and start times through completion. The fixture recorded one
+turn, one text result and one document plus a separate readiness notice.
+Health recorded zero crashes. The test stopped the temporary listener
+and verified disconnection. This exercised launcher exit only.
 
 ### Short host Wi-Fi outage at `a787768`
 
