@@ -1,4 +1,5 @@
 """Durable observed revocation; remote operations already accepted cannot be undone."""
+import asyncio
 import json
 from pathlib import Path
 from .contracts import Blocked
@@ -39,6 +40,8 @@ class FolderAccess:
     async def revoke(self, group, *, interrupt=True):
         app=self.app
         epoch,enabled=self.state(group)
+        if enabled and app.control.is_group(group):
+            app.control.mark_unverified()
         with app.db:
             if enabled:
                 app.db.execute('INSERT OR REPLACE INTO folder_access VALUES (?,?,0)',(group,epoch+1))
@@ -74,13 +77,18 @@ class FolderAccess:
         try:
             await self.app.codex.interrupt_turn(task['chat_id'],Path(task.get('cwd',task['folder'])),task['turn_id'])
             task['interruption']['status']='acknowledged'
+        except asyncio.CancelledError:
+            task['interruption'].update(status='unresolved', reason='Interruption acknowledgement was not received')
+            raise
         except Exception as error:
-            task['interruption'].update(status='unresolved',reason=str(error))
-        # Ack means requested, never proof of terminal interruption.
-        with self.app.db:
-            current=self.app._task(task['task_id'])
-            current['interruption']=task['interruption']
-            self.app._save(current)
+            task['interruption'].update(status='unresolved', reason=str(error))
+        finally:
+            # Even a disconnect while awaiting acknowledgement needs a durable outcome.
+            with self.app.db:
+                current = self.app._task(task['task_id'])
+                if current.get('turn_id') == task['turn_id']:
+                    current['interruption'] = task['interruption']
+                    self.app._save(current)
 
     def enable(self, group):
         epoch,_=self.state(group)

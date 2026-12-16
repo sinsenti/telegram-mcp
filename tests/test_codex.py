@@ -137,7 +137,7 @@ class CodexAdapterTests(unittest.IsolatedAsyncioTestCase):
             script.write_text(SERVER)
             codex=CodexAppServer(command=[sys.executable, str(script), 'approval'])
             chat=await codex.create_chat(path)
-            with self.assertRaisesRegex(Blocked, 'Needs permission'):
+            with self.assertRaisesRegex(Blocked, 'requires human attention'):
                 await codex.run(chat, path, 'Run a task')
             with self.assertRaises(ProcessLookupError):
                 os.kill(int((path/'server.pid').read_text()),0)

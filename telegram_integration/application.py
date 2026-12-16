@@ -19,7 +19,7 @@ def binding_released(task):
 
 
 class Application:
-    def __init__(self, database: Path, workspace: Path, telegram: TelegramAdapter, codex: CodexAdapter, catalog=None, *, live_preview=True):
+    def __init__(self, database: Path, workspace: Path, telegram: TelegramAdapter, codex: CodexAdapter, catalog=None, *, live_preview=True, remote_approvals=False):
         self.live_preview = live_preview
         database.parent.mkdir(parents=True, exist_ok=True)
         self.execution_path = database.resolve().with_name(database.resolve().name+'.execution.lock')
@@ -39,6 +39,9 @@ class Application:
         self.folder_access = FolderAccess(self)
         from .control import ControlGroup
         self.control = ControlGroup(self)
+        from .approvals import Reviews
+        self.reviews = Reviews(self)
+        self.remote_approvals = remote_approvals
         if hasattr(telegram,'set_access_guard'):
             telegram.set_access_guard(self.folder_access.check_enabled)
         from .monitoring import Monitoring
@@ -51,6 +54,7 @@ class Application:
         self.progress = Progress(self)
 
     async def close(self):
+        self.reviews.invalidate()
         try:
             await self.codex.aclose()
         finally:
@@ -111,6 +115,35 @@ class Application:
         await self._access(task['group_id'])
         if task.get('access_epoch',0) != self.folder_access.state(task['group_id'])[0]:
             raise Blocked('Task is paused after folder removal; a fresh request is required')
+
+    async def verify_review_project(self, task):
+        await self._current_project(task)
+        observed = await self.codex.observe_chat(task['chat_id'], Path(task['cwd']))
+        if any(observed.get(key) != task[key] for key in ('chat_id', 'cwd', 'project_id')):
+            raise Blocked('Project placement changed')
+
+    def require_active_task(self, task):
+        """Synchronous final check after remote review and immediately before sending."""
+        current = self._task(task['task_id'])
+        row = self.db.execute('SELECT data FROM group_projects WHERE id=?', (task['group_id'],)).fetchone()
+        mapping = json.loads(row[0]) if row else {}
+        keys = ('run', 'client_request_id', 'chat_id', 'turn_id', 'project_id', 'cwd', 'group_id', 'topic_id')
+        if (self.folder_access.state(task['group_id']) != (task['access_epoch'], 1)
+                or any(mapping.get(k) != task[k] for k in ('project_id', 'cwd'))
+                or any(current.get(k) != task[k] for k in keys)
+                or current['phase'] != 'executing' or current['status'] != 'running'
+                or current.get('cancel_request') or current.get('interruption')):
+            raise Blocked('Review no longer active')
+        self._validate_topic_binding(current)
+
+    async def _current_project(self, task):
+        projects = await asyncio.to_thread(self.catalog.refresh)
+        matches = [p for p in projects if p.id == task['project_id']]
+        root = Path(task['cwd'])
+        if len(matches) != 1 or matches[0].roots != (root,) or not root.is_dir():
+            raise Blocked('Saved project or working directory changed before start')
+        unique = sum(root == path for p in projects for path in p.roots) == 1
+        return matches[0], unique
 
     async def _read(self, group_id, message_id):
         await self._access(group_id)
@@ -208,6 +241,9 @@ class Application:
 
     async def handle(self, command: dict) -> dict:
         """Keep held-event admission outside execution and monitoring ownership."""
+        # Veto an in-flight decision before waiting for admission locks or Telegram.
+        if command.get('action') == 'telegram_event' and (command.get('kind') == 'edited_message' or command.get('edited')):
+            self.reviews.edited(command['group_id'], command['message_id'])
         if (command.get("action") in ("monitor_status", "status")
                 or (command.get("action") == "telegram_event"
                     and commands.command_name(command.get("text", "")) in commands.READ_ONLY)):
@@ -624,13 +660,11 @@ class Application:
         route = {}
         if task.get('project_id'):
             self._validate_topic_binding(task)
-            projects = await asyncio.to_thread(self.catalog.refresh)
-            roots = [p.roots for p in projects if p.id == task['project_id']]
-            if roots != [(Path(task['cwd']),)] or not Path(task['cwd']).is_dir():
-                raise Blocked('Saved project or working directory changed before start')
+            project, unique = await self._current_project(task)
+            if self.remote_approvals and self.control.status().get('group_id') and hasattr(self.telegram, 'review_message'):
+                route['on_approval'] = lambda params: self.reviews.review(task.copy(), project.name, params)
             route['project_id'] = task['project_id']
-            route['allow_legacy'] = (task.get('membership') == 'unique_project_cwd'
-                and sum(str(root) == task['cwd'] for p in projects for root in p.roots) == 1)
+            route['allow_legacy'] = task.get('membership') == 'unique_project_cwd' and unique
             await self._task_access(task)
         task.update(phase='executing',client_request_id=str(uuid.uuid4()))
         self._save(task)

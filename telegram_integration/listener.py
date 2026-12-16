@@ -158,7 +158,7 @@ async def run(args, *, connection=None):
                 auto_reconnect=False))
             watchers.append(asyncio.create_task(watch_connectivity(connection.network_restored)))
         async def serve(client):
-            application=Application(local/'state.sqlite',local/'tasks',TelethonAdapter(client),CodexAppServer(),catalog=CodexProjectCatalog(),
+            application=Application(local/'state.sqlite',local/'tasks',TelethonAdapter(client),CodexAppServer(),catalog=CodexProjectCatalog(), remote_approvals=True,
                                     live_preview=os.environ.get('TELEGRAM_LIVE_PREVIEW', '1') == '1')
             try:
                 await check_telegram(application)

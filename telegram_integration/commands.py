@@ -6,11 +6,13 @@ from .contracts import MissingMessage
 from .health import read_health
 from .authorization import sign_in_required
 
+REVIEWS = {'#approve', '#reject', '#permission'}
 READ_ONLY = {'#help', '#status', '#queue', '#health'}
 REQUEST_ACTIONS = {'#cancel', '#retry'}
 
 CONTROL_HELP = """#help — Show Codex Control commands.
 #health — Check listener and service health.
+#approve <id> or #reject <id> — Send a new message while Codex is waiting for this decision.
 #queue all — List outstanding requests across projects."""
 
 HELP = """#help — Show these examples.
@@ -27,7 +29,7 @@ HELP = """#help — Show these examples.
 def command_name(text):
     """Match the first whole token, leaving mentions and ordinary hashtags alone."""
     token = text.split(maxsplit=1)
-    if token and token[0].lower() in READ_ONLY | REQUEST_ACTIONS | {'#link', '#project'}:
+    if token and token[0].lower() in REVIEWS | READ_ONLY | REQUEST_ACTIONS | {'#link', '#project'}:
         return token[0].lower()
     return None
 
