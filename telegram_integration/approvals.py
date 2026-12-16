@@ -13,8 +13,8 @@ from .review_display import TOKEN_BYTES, TOKEN_PATTERN, displayable
 
 
 _FIELDS = {'threadId', 'turnId', 'itemId', 'startedAtMs', 'kind', 'command', 'cwd', 'reason',
-           'commandActions', 'availableDecisions', 'proposedExecpolicyAmendment'}
-_NULL_ONLY = {'approvalId', 'additionalPermissions', 'environmentId', 'networkApprovalContext',
+           'commandActions', 'availableDecisions', 'proposedExecpolicyAmendment', 'environmentId'}
+_NULL_ONLY = {'approvalId', 'additionalPermissions', 'networkApprovalContext',
               'proposedNetworkPolicyAmendments'}
 
 
@@ -22,6 +22,7 @@ def supported(params, cwd):
     choices = params.get('availableDecisions')
     if (params.keys() - _FIELDS - _NULL_ONLY or any(params.get(k) is not None for k in _NULL_ONLY)
             or params.get('kind', 'command') != 'command'
+            or params.get('environmentId') not in (None, 'local')
             or type(params.get('startedAtMs')) is not int
             or not all(isinstance(params.get(k), str) and params[k] for k in ('threadId','turnId','itemId','command'))
             or choices is not None and (not isinstance(choices, list) or 'accept' not in choices

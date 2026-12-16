@@ -95,10 +95,18 @@ One command only. Valid while Codex is waiting for this decision.
             with self.subTest(command=command):
                 self.assertIsNone(review_text(request(command=command), 'Demo', '/work/demo', 'abc'))
 
+    def test_explicit_local_environment_matches_legacy_command_review(self):
+        baseline = review_text(request(), 'Demo', '/work/demo', 'abc')
+        for environment in (None, 'local'):
+            with self.subTest(environment=environment):
+                self.assertEqual(review_text(request(environmentId=environment), 'Demo', '/work/demo', 'abc'),
+                                 baseline)
+
     def test_only_complete_safe_commands_with_known_scope(self):
         for change in (dict(command='git status; export TOKEN=SECRET'), dict(command='curl -u me:SECRET'),
                        dict(command='git status\rhidden'), dict(command='curl --password SECRET'),
                        dict(cwd='relative'), dict(kind='writeStdin'), dict(environmentId='remote'),
+                       dict(environmentId=''), dict(environmentId=['local']),
                        dict(availableDecisions=['acceptForSession']), dict(additionalPermissions={}),
                        dict(networkApprovalContext={}), dict(unknown=True), dict(approvalId='subshell')):
             with self.subTest(change=change):
