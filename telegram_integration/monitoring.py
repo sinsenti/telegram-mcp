@@ -89,7 +89,7 @@ class Monitoring:
     async def handle(self, c, *, replay=False, commit=True, access_checked=False):
         app=self.app
         if c['action']=='monitor_status':
-            return {'status':'monitoring','catchup_uncertainties':[dict(group_id=g,message_id=m,reason=r) for g,m,r in app.db.execute('SELECT * FROM catchup_uncertainties ORDER BY group_id,message_id')],
+            return {'status':'monitoring','control_group':app.control.status(),'catchup_uncertainties':[dict(group_id=g,message_id=m,reason=r) for g,m,r in app.db.execute('SELECT * FROM catchup_uncertainties ORDER BY group_id,message_id')],
                     'catchup_progress':[dict(group_id=g,cutoff=c,message_id=m) for g,c,m in app.db.execute('SELECT * FROM catchup_progress ORDER BY group_id')],
                     'generated_sends':[dict(operation_id=r[0],group_id=r[1],status=r[2]) for r in app.db.execute('SELECT * FROM generated_sends')],
                     'held_events':[dict(group_id=r[0],message_id=r[1],reason=r[2]) for r in app.db.execute('SELECT group_id,message_id,reason FROM held_events')],
@@ -113,6 +113,14 @@ class Monitoring:
             # Gate every removed group before awaiting any remote interruption.
             for group in known-groups:
                 await app.folder_access.interrupt_group(group)
+            control = app.control.status().get("group_id")
+            if control is not None:
+                if control in groups:
+                    app.folder_access.enable(control)
+                try:
+                    await app.control.require_access(control)
+                except Blocked:
+                    groups = groups - {control}
             for group in groups:
                 app.folder_access.enable(group)
                 row=app.db.execute('SELECT status FROM monitoring_groups WHERE group_id=?',(group,)).fetchone()
@@ -124,7 +132,9 @@ class Monitoring:
                     with app.db:
                         app.db.execute('INSERT OR REPLACE INTO monitoring_groups VALUES (?,?,?)',(group,cutoff,'readiness_pending'))
                 try:
-                    ready_id=await app._send_generated('text',group,None,'Codex monitoring is ready. Post a fresh #codex request in a topic to start work.',None,operation_key=f'readiness:{group}:{cutoff}')
+                    text = ('Codex Control is ready. Send #help for examples.' if app.control.is_group(group)
+                            else 'Codex monitoring is ready. Post a fresh #codex request in a topic to start work. Send #help for examples.')
+                    ready_id=await app._send_generated('text',group,None,text,None,operation_key=f'readiness:{group}:{cutoff}')
                 except Exception:
                     with app.db:
                         app.db.execute("UPDATE monitoring_groups SET status='readiness_uncertain' WHERE group_id=? AND status!='disabled'",(group,))
@@ -158,7 +168,7 @@ class Monitoring:
             elif app.db.execute("SELECT 1 FROM generated_sends WHERE group_id=? AND status!='confirmed'",(group,)).fetchone():
                 disposition=AdmissionDisposition.HELD
                 reason='Unresolved integration send; waiting for reconciliation'
-            marker=bool(MARKER.search(c.get('text','')))
+            marker=not app.control.is_group(group) and bool(MARKER.search(c.get('text','')))
             if reason:
                 if disposition is AdmissionDisposition.HELD:
                     with app.db if commit else nullcontext():
@@ -170,6 +180,8 @@ class Monitoring:
                 if marker:
                     cursor=app.db.execute('INSERT OR IGNORE INTO trigger_requests(account_id,group_id,message_id,data,status) VALUES (?,?,?,?,?)',(int(account[0]),group,message,json.dumps(c),'pending'))
                     return {'status':'admitted' if cursor.rowcount else 'duplicate'}
+            if app.control.is_group(group):
+                return {'status':'ignored','reason':'Codex Control is reserved for operations'}
             if not replay and (c.get('text','').strip()=='#link' or c.get('text','').strip().isdigit()):
                 if app.lock.locked():
                     return {'status':'held','reason':'Execution is active; resend the chat command after it finishes'}

@@ -124,6 +124,33 @@ class TelethonAdapter:
         self.access_guard(group_id)
         return peer
 
+    async def owner_only(self, group_id, owner):
+        """Use fresh full group metadata. A partial member page cannot prove exclusivity."""
+        peer = await self._peer(group_id)
+        if isinstance(peer, types.InputPeerChat):
+            result = await self.client(functions.messages.GetFullChatRequest(peer.chat_id))
+            full = result.full_chat
+            roster = full.participants
+            entity = next((chat for chat in result.chats if utils.get_peer_id(chat) == group_id), None)
+            return bool(isinstance(entity, types.Chat) and entity.creator and entity.participants_count == 1
+                        and not (entity.left or entity.deactivated or entity.migrated_to)
+                        and isinstance(roster, types.ChatParticipants) and len(roster.participants) == 1
+                        and full.id == roster.chat_id == peer.chat_id
+                        and isinstance(roster.participants[0], types.ChatParticipantCreator)
+                        and roster.participants[0].user_id == owner)
+        if not isinstance(peer, types.InputPeerChannel):
+            return False
+        result = await self.client(functions.channels.GetFullChannelRequest(peer))
+        full = result.full_chat
+        if full.id != peer.channel_id or getattr(full, 'participants_count', None) != 1:
+            return False
+        # Creator is perspective-specific to this authenticated Telegram account.
+        entity = next((chat for chat in result.chats if utils.get_peer_id(chat) == group_id), None)
+        return bool(isinstance(entity, types.Channel) and entity.megagroup and entity.creator
+                    and not (entity.left or entity.min or entity.broadcast or entity.username
+                             or entity.usernames or entity.has_geo or entity.has_link
+                             or getattr(full, 'linked_chat_id', None)))
+
     async def group_metadata(self, group_id):
         peer = await self._peer(group_id)
         entity = await self.client.get_entity(peer)

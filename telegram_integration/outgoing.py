@@ -53,7 +53,10 @@ class Outgoing:
                 app.db.execute('INSERT INTO outgoing_operations VALUES (?,?)',(identity,json.dumps(operation)))
                 app.db.execute('INSERT INTO generated_sends VALUES (?,?,?)',(identity,group,'pending'))
         group=operation['group_id']; args=list(operation['args']); kind=operation['kind']
-        await app._access(group)
+        if app.control.is_group(group) or identity.startswith('control:'):
+            await app.control.require_access(group)
+        else:
+            await app._access(group)
         if operation.get('account_id') is not None and await app.telegram.self_id()!=operation['account_id']:
             raise Blocked('Outgoing operation belongs to a different Telegram account')
         if kind=='document':
