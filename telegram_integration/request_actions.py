@@ -21,12 +21,7 @@ async def cancel_candidates(app, source):
 
 
 async def cancel(app, target):
-    with app.db:
-        changed = app.db.execute("""
-            UPDATE trigger_requests SET status='cancelled'
-            WHERE sequence=? AND status='pending'
-        """, (target['sequence'],)).rowcount
-    if changed:
+    if app.monitoring.cancel_pending(target['sequence']):
         return f"Cancelled queued request {target['message_id']}."
     return f"Request {target['message_id']} is no longer queued. Nothing cancelled."
 
