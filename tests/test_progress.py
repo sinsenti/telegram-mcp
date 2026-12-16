@@ -42,6 +42,120 @@ class ProgressTests(unittest.IsolatedAsyncioTestCase):
                                self.codex, catalog=self.catalog)
         await self.app.handle({'action': 'monitor_enable'})
 
+    async def test_latest_commentary_edits_one_receipt_and_stays_out_of_followup(self):
+        from pathlib import Path
+        from telegram_integration.contracts import Context, RunResult
+        callbacks = []
+        prompts = []
+
+        async def run(chat, cwd, prompt, *, on_turn_accepted, on_commentary, **kwargs):
+            prompts.append(prompt)
+            turn = f'turn-{len(prompts)}'
+            await on_turn_accepted(turn)
+            if not callbacks:
+                await on_commentary('other', 'Wrong turn')
+                await on_commentary(turn, 'Reading the examples.')
+                await on_commentary(turn, 'Checking the totals.')
+            else:
+                await callbacks[0]('turn-1', 'Late update')
+            callbacks.append(on_commentary)
+            return RunResult('Done', 'Hello', turn)
+
+        self.codex.run = run
+        await self.event(topic_id=2)
+        result = await self.app.handle({'action': 'dispatch_pending'})
+        self.assertEqual(result['status'], 'finished', result)
+        previews = [text for _, _, text in self.edits if '\n' in text]
+        self.assertEqual([text.split('\n', 1)[1] for text in previews],
+                         ['Reading the examples.', 'Checking the totals.'])
+        self.assertEqual({mid for _, mid, _ in self.edits}, {501})
+        self.assertEqual((len(self.sent), len(self.results)), (1, 2))
+        terminal = self.edits[-1]
+        await callbacks[0]('turn-1', 'Late update')
+        self.assertEqual(self.edits[-1], terminal)
+        self.assertIn('Finished', terminal[2])
+
+        async def history(group, message, scope, *, upper_bound=None):
+            return Context((Message(10, 501, previews[-1], topic_id=2, reply_to_id=101),
+                            Message(10, 701, '#codex revise', topic_id=2)))
+
+        await self.restart()
+        self.telegram.context = history
+        await self.event(701, topic_id=2)
+        result = await self.app.handle({'action': 'dispatch_pending'})
+        self.assertEqual(result['status'], 'finished', result)
+        self.assertNotIn('Checking the totals.', (Path(result['folder']) / 'input-2.txt').read_text())
+        self.assertNotIn('Checking the totals.', prompts[-1])
+        self.assertNotIn('Late update', str(self.edits))
+
+    async def test_unsafe_commentary_falls_back_to_verified_stage(self):
+        from telegram_integration.contracts import RunResult
+        stages = []
+
+        async def run(*args, on_turn_accepted, on_commentary, **kwargs):
+            await on_turn_accepted('owned')
+            for update in ('{"status":"completed"', '"markdown": "summary"', 'Reading /private/path',
+                           'C:\\Users\\private', 'Traceback (most recent call last)',
+                           'RuntimeError: private', 'Bearer abc', 'TOKEN=abc', 'My password is abc',
+                           'Access key sk-abcdefg', '```sh\nls -la', 'user@example.org', 'a' * 4096):
+                await on_commentary('owned', 'Preparing the summary.')
+                await on_commentary('owned', update)
+                stages.append(self.edits[-1][2])
+            return RunResult('Done', 'Hello', 'owned')
+
+        self.codex.run = run
+        await self.event(topic_id=2)
+        result = await self.app.handle({'action': 'dispatch_pending'})
+        self.assertEqual(result['status'], 'finished', result)
+        for stage in stages:
+            self.assertRegex(stage, r'^Running · \d+s$')
+        self.assertEqual({text.split('\n')[1] for _, _, text in self.edits if '\n' in text},
+                         {'Preparing the summary.'})
+
+    async def test_reconnect_edits_only_latest_complete_update_on_existing_receipt(self):
+        from telegram_integration.contracts import RunResult
+        edit = self.telegram.edit_progress
+
+        async def offline(*args):
+            raise ConnectionError()
+
+        async def run(*args, on_turn_accepted, on_commentary, **kwargs):
+            await on_turn_accepted('owned')
+            self.telegram.edit_progress = offline
+            await on_commentary('owned', 'Reading the examples.')
+            await on_commentary('owned', 'Checking the totals.')
+            self.telegram.edit_progress = edit
+            await self.app.handle({'action': 'monitor_enable'})
+            return RunResult('Done', 'Hello', 'owned')
+
+        self.codex.run = run
+        await self.event(topic_id=2)
+        await self.app.handle({'action': 'dispatch_pending'})
+        self.assertEqual([(mid, text.split('\n')[1]) for _, mid, text in self.edits if '\n' in text],
+                         [(501, 'Checking the totals.')])
+        self.assertEqual((len(self.sent), len(self.results)), (1, 2))
+        self.assertIn('Finished', self.edits[-1][2])
+
+    async def test_commentary_shows_current_elapsed_time_and_survives_minute_tick(self):
+        from unittest.mock import patch
+        from telegram_integration.contracts import RunResult
+        now = [1000]
+
+        async def run(*args, on_turn_accepted, on_commentary, **kwargs):
+            await on_turn_accepted('owned')
+            now[0] += 17
+            await on_commentary('owned', 'Checking the totals.')
+            now[0] += 60
+            await self.app.handle({'action': 'monitor_refresh'})
+            return RunResult('Done', 'Hello', 'owned')
+
+        self.codex.run = run
+        with patch('time.time', lambda: now[0]):
+            await self.event(topic_id=2)
+            await self.app.handle({'action': 'dispatch_pending'})
+        self.assertEqual([text for _, _, text in self.edits if '\n' in text],
+                         ['Running · 17s\nChecking the totals.', 'Running · 1m 17s\nChecking the totals.'])
+
     async def test_admission_survives_duplicate_and_restart_and_positions_advance(self):
         await self.event(topic_id=2)
         await self.event(topic_id=2)
