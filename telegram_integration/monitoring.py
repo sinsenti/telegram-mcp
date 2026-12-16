@@ -440,6 +440,9 @@ class Monitoring:
                 task.update(phase='captured', status='running')
                 app._save(task)
                 outcome = await Recovery(app).one(task)
+                if outcome['status'] == 'pending':
+                    # No external start. Recovery still owns this captured run.
+                    return outcome
             else:
                 outcome=await app._handle(dict(action='task',group_id=group,message_id=message,scope='topic',destination='project',context_upper_bound=message,request_sequence=sequence,source_topic_id=trigger.topic_id))
         except CodexAuthorizationRequired:

@@ -388,3 +388,32 @@ class RetryTests(unittest.IsolatedAsyncioTestCase):
         self.codex.observe_chat = observe
         self.assertEqual((await self.dispatch())['status'], 'finished')
         self.assertEqual(len(self.starts), 2)
+
+    async def test_transient_revalidation_of_waiting_retry_does_not_report_failure(self):
+        from telegram_integration.contracts import ChatBusy
+
+        async def busy(*args, **kwargs):
+            raise ChatBusy('Desktop active')
+
+        await self.dispatch()
+        await self.command()
+        run = self.codex.run
+        self.codex.run = busy
+        self.assertEqual((await self.dispatch())['status'], 'busy')
+        self.codex.run = run
+        message = self.telegram.message
+        reads = 0
+
+        async def unavailable(*args):
+            nonlocal reads
+            reads += 1
+            if reads == 2:
+                raise TimeoutError()
+            return await message(*args)
+
+        self.telegram.message = unavailable
+        self.assertEqual((await self.dispatch())['status'], 'pending')
+        status = await self.app.handle(dict(action='monitor_status'))
+        self.assertNotEqual(status['requests'][0]['status'], 'blocked')
+        await self.dispatch()
+        self.assertEqual(len(self.starts), 2)
