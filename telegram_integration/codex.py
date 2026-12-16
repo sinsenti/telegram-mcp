@@ -283,7 +283,7 @@ class CodexAppServer:
                 await connection.request('thread/resume', {'threadId': chat_id, 'cwd': str(cwd)})
                 yield connection
 
-    async def run(self, chat_id: str, cwd: Path, prompt: str, inputs=(), *, project_id=None, allow_legacy=False, client_request_id=None, on_turn_accepted=None, output_directory: Path | None = None) -> RunResult:
+    async def run(self, chat_id: str, cwd: Path, prompt: str, inputs=(), *, project_id=None, allow_legacy=False, client_request_id=None, on_turn_accepted=None, on_commentary=None, output_directory: Path | None = None) -> RunResult:
         # An unstarted chat has no persisted turn history yet. Only this retained
         # creation connection proves that we have never sent its first turn.
         newly_created = chat_id in self._pending
@@ -375,7 +375,7 @@ Mention preserved excluded inputs in the explanation and Markdown result.
                 if turn.get("status") == "failed":
                     _check_authorization(turn.get("error"))
                     raise Blocked(f'Codex turn {turn_id} {turn["status"]}: {turn.get("error")}')
-                return await self._wait_result(connection,chat_id,turn_id)
+                return await self._wait_result(connection, chat_id, turn_id, on_commentary)
             finally:
                 self._active.pop(chat_id,None)
 
@@ -399,7 +399,7 @@ blocked and explain the missing capability; never replace it with a renamed text
 The integration separately sends your Markdown summary; do not list a duplicate of it.
 """
 
-    async def _wait_result(self, connection, chat_id, turn_id):
+    async def _wait_result(self, connection, chat_id, turn_id, on_commentary):
         final_text = None
         while True:
             event = await connection.next_event()
@@ -408,8 +408,18 @@ The integration separately sends your Markdown summary; do not list a duplicate 
                 continue
             if event.get('method') == 'item/completed' and params.get('turnId') == turn_id:
                 item = params.get('item', {})
-                if item.get('type') == 'agentMessage' and item.get('phase') != 'commentary':
+                if not isinstance(item, dict) or item.get('type') != 'agentMessage':
+                    continue
+                if item.get('phase') != 'commentary':
                     final_text = item.get('text')
+                elif on_commentary is not None and item.get('moderation') is None:
+                    text = item.get('text')
+                    if isinstance(text, str) and text.strip():
+                        try:
+                            await on_commentary(turn_id, text.strip())
+                        except Exception:
+                            # A preview failure cannot change the turn outcome.
+                            pass
             if event.get('method') == 'turn/completed' and params.get('turn', {}).get('id') == turn_id:
                 turn = params['turn']
                 if turn.get("status") == "interrupted":
