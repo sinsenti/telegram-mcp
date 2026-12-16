@@ -12,11 +12,12 @@ import time
 
 CHECK_INTERVAL = 60
 STALE_AFTER = 120
+STABLE_RUNTIME = 300
 
 
-def _listener(local):
+def _owner(local, name):
     try:
-        with (local / 'listener.lock').open('rb') as lock:
+        with (local / name).open('rb') as lock:
             fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
     except BlockingIOError:
         return 'running'
@@ -66,11 +67,23 @@ def _blockers(local, stopped):
 
 
 def read_health(local, *, now=None):
-    listener = _listener(local)
+    listener = _owner(local, 'listener.lock')
+    supervisor = _owner(local, 'session.lock')
+    failures = 0
+    if supervisor == 'running':
+        try:
+            status = json.loads((local / 'supervisor.json').read_text())
+            if status['state'] in ('running', 'backoff', 'crash_loop'):
+                supervisor = status['state']
+                if supervisor != 'running' or time.monotonic() - status['since'] < STABLE_RUNTIME:
+                    failures = int(status['failures'])
+        except (OSError, ValueError, TypeError, KeyError):
+            supervisor = 'unknown'
     data = _snapshot(local)
     now = time.time() if now is None else now
     fresh = data and 0 <= now - data['checked_at'] < STALE_AFTER
-    report = dict(listener=listener, checked_at=data.get('checked_at'),
+    report = dict(listener=listener, supervisor=supervisor, crash_count=failures,
+                  checked_at=data.get('checked_at'),
                   snapshot='fresh' if fresh else 'stale' if data else 'unknown',
                   last_sync=data.get('last_sync'))
     for key in ('connection', 'authorization', 'dispatch', 'refresh', 'codex'):
