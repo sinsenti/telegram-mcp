@@ -4,6 +4,8 @@ from collections import Counter
 from dataclasses import dataclass
 from time import monotonic
 
+from .commands import command_source
+
 
 def display(value, fallback):
     if re.search(r"[/\\]|\b(?:token|secret|password|api[_-]?key|bearer)\b|\S{40,}", value, re.I):
@@ -51,8 +53,8 @@ class RoutingCommands:
         key = f'routing:{group}:{message}'
         if app.db.execute('SELECT 1 FROM generated_sends WHERE id=?', (key,)).fetchone():
             return {'status': 'duplicate'}
-        source = await app._read(group, message)
-        if source.text != event['text']:
+        source = await command_source(app, event)
+        if source is None:
             return {'status': 'ignored'}
         scope = group, source.topic_id
         token = source.text.strip().lower()

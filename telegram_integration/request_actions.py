@@ -3,7 +3,7 @@ from datetime import datetime, timedelta, timezone
 import time
 
 from . import interruption
-from .contracts import MissingMessage
+from .commands import command_source
 from .retry import retry, retry_candidates
 
 
@@ -56,11 +56,8 @@ async def dispatch(app, event, command):
     key = f"command:{event['account_id']}:{group}:{message}"
     if app.db.execute('SELECT 1 FROM request_commands WHERE id=?', (key,)).fetchone():
         return {'status': 'duplicate'}
-    try:
-        source = await app._read(group, message)
-    except MissingMessage:
-        return {'status': 'ignored'}
-    if source.text != event['text']:
+    source = await command_source(app, event)
+    if source is None:
         return {'status': 'ignored'}
     prompts = app.monitoring.request_prompts
     selection = command is None

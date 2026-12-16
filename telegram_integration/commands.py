@@ -94,14 +94,19 @@ def health_report(app):
     )
 
 
+async def command_source(app, event):
+    try:
+        source = await app._read(int(event['group_id']), int(event['message_id']))
+    except MissingMessage:
+        return None
+    return source if source.text == event['text'] else None
+
+
 async def dispatch(app, event):
     group, message = int(event['group_id']), int(event['message_id'])
-    try:
-        source = await app._read(group, message)
-    except MissingMessage:
-        return {'status': 'ignored', 'reason': 'Command deleted'}
-    if source.text != event['text']:
-        return {'status': 'ignored', 'reason': 'Command changed since observation'}
+    source = await command_source(app, event)
+    if source is None:
+        return {'status': 'ignored'}
     key = f"command:{event['account_id']}:{group}:{message}"
     global_queue = source.text.lower().split() == ['#queue', 'all']
     control = app.control.is_group(group)

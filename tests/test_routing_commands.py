@@ -252,3 +252,13 @@ class RoutingCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual((await self.event(301, '80', reply=202))['status'], 'linked')
         result = await self.event(302, '80', reply=200 + len(self.sent))
         self.assertEqual(result['chat_id'], '80')
+
+    async def test_deleted_link_is_ignored_before_offering_choices(self):
+        from telegram_integration.contracts import MissingMessage
+
+        async def deleted(group, identity):
+            raise MissingMessage('Deleted')
+
+        self.telegram.message = deleted
+        self.assertEqual((await self.event(101, '#link'))['status'], 'ignored')
+        self.assertEqual(len(self.sent), 1)
