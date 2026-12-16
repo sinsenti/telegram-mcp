@@ -8,7 +8,7 @@ import stat
 import uuid
 from dataclasses import asdict, replace
 from pathlib import Path
-from .authorization import TELEGRAM_ERRORS, require_sign_in
+from .authorization import TELEGRAM_ERRORS, require_sign_in, CodexAuthorizationRequired
 from .contracts import Blocked, CodexAdapter, TelegramAdapter, TaskInput
 from .attachments import owned_directory, family, digest, validate_evidence, FAMILIES
 
@@ -825,6 +825,12 @@ class Application:
             self._save(task)
             result = await self._start_captured(task,text,inputs)
             await self._finish_result(task,result,inputs)
+        except (CodexAuthorizationRequired, *TELEGRAM_ERRORS) as exc:
+            service = 'codex' if isinstance(exc, CodexAuthorizationRequired) else 'telegram'
+            pause = require_sign_in(self.db, service)
+            task.update(status='blocked', reason=pause['reason'])
+            self._save(task)
+            return dict(task, service=service, sign_in=True)
         except Exception as exc:
             task.update(status='blocked', reason=str(exc))
             if task.get('phase') != 'reporting':

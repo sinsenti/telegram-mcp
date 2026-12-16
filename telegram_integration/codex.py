@@ -6,7 +6,18 @@ from pathlib import Path
 from dataclasses import asdict
 from copy import deepcopy
 
+from .authorization import CodexAuthorizationRequired
 from .contracts import Blocked, RunResult, InputEvidence, TurnObservation, ResultArtifact
+
+
+def _check_authorization(error):
+    if not isinstance(error, dict):
+        return
+    info = error.get('codexErrorInfo')
+    if info == 'unauthorized' or (isinstance(info, dict) and any(
+            isinstance(value, dict) and value.get('httpStatusCode') == 401
+            for value in info.values())):
+        raise CodexAuthorizationRequired()
 
 
 _RESULT_SCHEMA = {
@@ -91,6 +102,9 @@ class _Connection:
             await self.send({'id':request_id,'method':method,'params':params})
             message = await asyncio.wait_for(future,self.timeout)
             if 'error' in message:
+                _check_authorization(message['error'].get('data'))
+                if message['error'].get('code') == 401:
+                    raise CodexAuthorizationRequired()
                 raise Blocked(f"Codex rejected {method}: {message['error'].get('message','unknown error')}")
             return message['result']
         except TimeoutError as exc:
@@ -342,6 +356,7 @@ Mention preserved excluded inputs in the explanation and Markdown result.
                     if observed.result is not None: return observed.result
                     raise Blocked(observed.reason or 'Completed Codex output is unavailable; inspect the chat.')
                 if turn.get('status') in ('interrupted','failed'):
+                    _check_authorization(turn.get('error'))
                     raise Blocked(f'Codex turn {turn_id} {turn["status"]}: {turn.get("error")}')
                 return await self._wait_result(connection,chat_id,turn_id)
             finally:
@@ -381,6 +396,7 @@ The integration separately sends your Markdown summary; do not list a duplicate 
             if event.get('method') == 'turn/completed' and params.get('turn', {}).get('id') == turn_id:
                 turn = params['turn']
                 if turn.get('status') != 'completed':
+                    _check_authorization(turn.get('error'))
                     raise Blocked(f'Codex turn {turn_id} {turn.get("status")}: {turn.get("error")}')
                 break
         return self._parse_result(final_text,turn_id)
@@ -444,6 +460,7 @@ The integration separately sends your Markdown summary; do not list a duplicate 
         status=found[0].get('status')
         if status not in ('inProgress','completed','interrupted','failed'):
             return TurnObservation(turn_id,'unknown',reason='Codex returned an unknown turn status')
+        _check_authorization(found[0].get('error'))
         if status!='completed': return TurnObservation(turn_id,status,reason=str(found[0].get('error') or '') or None)
         try:
             entries=await self._items(connection,chat_id,turn_id)

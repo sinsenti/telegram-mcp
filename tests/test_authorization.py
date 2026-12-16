@@ -117,3 +117,36 @@ class AuthorizationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(recovered['tasks'][0]['message_id'], 101)
         self.assertEqual((await self.dispatch())['message_id'], 102)
         self.assertEqual(len(self.codex.runs), 2)
+
+    async def test_revoked_during_dispatch_stops_listener_and_keeps_claim(self):
+        import asyncio
+        from telethon.errors import SessionRevokedError
+        from telegram_integration.listener import listen
+        from telegram_integration.reconnection import TelegramAuthorizationRequired
+        from test_worker_recovery import Client
+        self.telegram.message = AsyncMock(side_effect=SessionRevokedError(None))
+        with self.assertRaises(TelegramAuthorizationRequired):
+            await asyncio.wait_for(listen(self.app, Client()), 1)
+        status = await self.app.handle(dict(action='monitor_status'))
+        self.assertIn('login-qr', status['sign_in_required']['telegram'])
+        self.assertEqual([r['status'] for r in status['requests']], ['pending', 'pending'])
+
+    async def test_structured_unauthorized_turn_preserves_intent_and_hides_detail(self):
+        import sys
+        from telegram_integration.codex import CodexAppServer
+        from test_codex import SERVER
+        script = self.root/'expired.py'
+        script.write_text(SERVER.replace("Path('server.pid')", "Path(__file__).with_suffix('.pid')")
+            .replace("    result={}", """    result={}
+    if method=='account/read':
+        result={'requiresOpenaiAuth':True, 'account':{'type':'chatgpt'}, 'userId':'original-user'}""")
+            .replace("'turn':{'id':'turn-actual','status':'completed'}",
+                     "'turn':{'id':'turn-actual','status':'failed','error':{'codexErrorInfo':'unauthorized','message':'private detail'}}"))
+        self.app.codex = CodexAppServer([sys.executable, str(script), 'expired'])
+        result = await self.dispatch()
+        self.assertEqual(result['turn_id'], 'turn-actual')
+        self.assertIn('codex login', result['reason'])
+        self.assertNotIn('private detail', str(result))
+        status = await self.app.handle(dict(action='monitor_status'))
+        self.assertIn('codex', status['sign_in_required'])
+        self.assertEqual([r['status'] for r in status['requests']], ['uncertain', 'pending'])

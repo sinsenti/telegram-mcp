@@ -3,12 +3,18 @@ import hashlib
 
 from telethon import errors
 
+from .contracts import Blocked
 from .reconnection import TELEGRAM_HELP, TelegramAuthorizationRequired
 
 
 TELEGRAM_ERRORS = (errors.UnauthorizedError, errors.AuthKeyDuplicatedError, TelegramAuthorizationRequired)
 CODEX_HELP = 'Run codex login with the original account to resume queued work.'
 GUIDANCE = {'telegram': TELEGRAM_HELP, 'codex': CODEX_HELP}
+
+
+class CodexAuthorizationRequired(Blocked):
+    def __init__(self):
+        super().__init__(CODEX_HELP)
 
 
 def setting(db, key):
@@ -39,6 +45,8 @@ async def check_codex(app):
         return
     try:
         identity = await app.codex.account_identity()
+    except CodexAuthorizationRequired:
+        return require_sign_in(app.db, 'codex')
     except (FileNotFoundError, PermissionError):
         return dict(status='pending', service='codex', reason='Codex executable unavailable.')
     except Exception:

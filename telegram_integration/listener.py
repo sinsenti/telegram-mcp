@@ -25,7 +25,12 @@ async def deliver(application, event, account_id, kind='new_message'):
 
 async def listen(application, client, *, sync_references=True, health=None, diagnostics=None,
                  connection=None, sleep=asyncio.sleep):
-    record = diagnostics.record if diagnostics is not None else lambda *_: None
+    revoked = asyncio.Event()
+    def record(action, outcome):
+        if outcome.get('service') == 'telegram' and outcome.get('sign_in'):
+            revoked.set()
+        if diagnostics is not None:
+            diagnostics.record(action, outcome)
     account=await application.telegram.self_id()
     ready=asyncio.Event()
     async def receive(event):
@@ -54,7 +59,7 @@ async def listen(application, client, *, sync_references=True, health=None, diag
             outcome=await application.handle({'action':'dispatch_pending'})
             record('dispatch_pending', outcome)
             if health: health.activity('dispatch')
-            await sleep(0.25)
+            await sleep(30 if outcome.get('service') == 'codex' else 0.25)
     async def refresh():
         while True:
             await sleep(30)
@@ -87,7 +92,17 @@ async def listen(application, client, *, sync_references=True, health=None, diag
         restart('refresh')
         if health:
             health.workers_started(application.codex, restart=restart, **tasks)
-        await client.run_until_disconnected()
+        disconnected = asyncio.create_task(client.run_until_disconnected())
+        expired = asyncio.create_task(revoked.wait())
+        try:
+            await asyncio.wait((disconnected, expired), return_when=asyncio.FIRST_COMPLETED)
+            if revoked.is_set():
+                raise TelegramAuthorizationRequired(TELEGRAM_HELP)
+            await disconnected
+        finally:
+            disconnected.cancel()
+            expired.cancel()
+            await asyncio.gather(disconnected, expired, return_exceptions=True)
     finally:
         if health: health.workers_stopped()
         for task in tasks.values(): task.cancel()
