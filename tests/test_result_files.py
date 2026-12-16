@@ -45,12 +45,13 @@ class FileCodex(Codex):
         return dict(chat_id=chat_id, cwd=str(cwd), project_id='server-help')
 
     async def run(self, chat_id, cwd, prompt, inputs=(), *, client_request_id=None,
-                  on_turn_accepted=None, output_directory=None):
+                  on_turn_accepted=None, output_directory=None, project_id=None, allow_legacy=False):
         self.runs.append((chat_id, cwd, prompt, output_directory))
         assert output_directory is not None
         # The directory and its identity must be committed before external work.
         task = self.app._task(next(iter(self.app.db.execute('SELECT id FROM tasks')))[0])
         assert task['output_directory'] == str(output_directory)
+        assert project_id == task.get("project_id")
         assert task['phase'] == 'executing' and task['client_request_id']
         for name, content in self.payloads.items():
             (output_directory / name).write_bytes(content)

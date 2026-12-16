@@ -22,7 +22,8 @@ async def deliver(application, event, account_id, kind='new_message'):
         'edited':bool(getattr(message,'edit_date',None)),
         'forwarded':bool(getattr(message,'fwd_from',None))})
 
-async def listen(application, client, *, sync_references=True, health=None, diagnostics=None, connection=None):
+async def listen(application, client, *, sync_references=True, health=None, diagnostics=None,
+                 connection=None, sleep=asyncio.sleep):
     record = diagnostics.record if diagnostics is not None else lambda *_: None
     account=await application.telegram.self_id()
     ready=asyncio.Event()
@@ -52,16 +53,22 @@ async def listen(application, client, *, sync_references=True, health=None, diag
             outcome=await application.handle({'action':'dispatch_pending'})
             record('dispatch_pending', outcome)
             if health: health.activity('dispatch')
-            await asyncio.sleep(0.25)
+            await sleep(0.25)
     async def refresh():
         while True:
-            await asyncio.sleep(30)
+            await sleep(30)
             record('monitor_refresh', await application.handle({'action':'monitor_refresh'}))
             record('monitor_catch_up', await catch_up())
             if sync_references:
                 record('sync_references', await application.handle({'action':'sync_references'}))
             if health: health.activity('refresh')
-    tasks=[]
+    tasks = {}
+    def restart(name):
+        if name in tasks:
+            record(f"{name}_worker", {"status": "failed"})
+        tasks[name] = asyncio.create_task(worker() if name == 'dispatch' else refresh())
+        return tasks[name]
+
     try:
         outcome=await application.handle({'action':'monitor_enable'})
         record('monitor_enable', outcome)
@@ -73,14 +80,15 @@ async def listen(application, client, *, sync_references=True, health=None, diag
         if connection: connection.synchronized()
         record('monitor_catch_up', await catch_up())
         record('recover', await application.handle({'action':'recover'}))
-        tasks=[asyncio.create_task(worker()),asyncio.create_task(refresh())]
+        restart('dispatch')
+        restart('refresh')
         if health:
-            health.workers_started(application.codex, dispatch=tasks[0], refresh=tasks[1])
+            health.workers_started(application.codex, restart=restart, **tasks)
         await client.run_until_disconnected()
     finally:
-        for task in tasks: task.cancel()
-        await asyncio.gather(*tasks,return_exceptions=True)
         if health: health.workers_stopped()
+        for task in tasks.values(): task.cancel()
+        await asyncio.gather(*tasks.values(),return_exceptions=True)
         client.remove_event_handler(mapping)
         client.remove_event_handler(receive)
         client.remove_event_handler(edited)

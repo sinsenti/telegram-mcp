@@ -12,11 +12,12 @@ import time
 
 CHECK_INTERVAL = 60
 STALE_AFTER = 120
+STABLE_RUNTIME = 300
 
 
-def _listener(local):
+def _owner(local, name):
     try:
-        with (local / 'listener.lock').open('rb') as lock:
+        with (local / name).open('rb') as lock:
             fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
     except BlockingIOError:
         return 'running'
@@ -66,15 +67,29 @@ def _blockers(local, stopped):
 
 
 def read_health(local, *, now=None):
-    listener = _listener(local)
+    listener = _owner(local, 'listener.lock')
+    supervisor = _owner(local, 'session.lock')
+    failures = 0
+    if supervisor == 'running':
+        try:
+            status = json.loads((local / 'supervisor.json').read_text())
+            if status['state'] in ('running', 'backoff', 'crash_loop'):
+                supervisor = status['state']
+                if supervisor != 'running' or time.monotonic() - status['since'] < STABLE_RUNTIME:
+                    failures = int(status['failures'])
+        except (OSError, ValueError, TypeError, KeyError):
+            supervisor = 'unknown'
     data = _snapshot(local)
     now = time.time() if now is None else now
     fresh = data and 0 <= now - data['checked_at'] < STALE_AFTER
-    report = dict(listener=listener, checked_at=data.get('checked_at'),
+    report = dict(listener=listener, supervisor=supervisor, crash_count=failures,
+                  checked_at=data.get('checked_at'),
                   snapshot='fresh' if fresh else 'stale' if data else 'unknown',
                   last_sync=data.get('last_sync'))
     for key in ('connection', 'authorization', 'dispatch', 'refresh', 'codex'):
         report[key] = data.get(key, 'unknown') if fresh and listener == 'running' else 'unknown'
+    if fresh and listener == 'running':
+        report['worker_attention'] = data.get('worker_attention', [])
     if listener == 'stopped':
         report['connection'] = 'disconnected'
     report['recovery_blockers'] = _blockers(local, listener == 'stopped')
@@ -87,7 +102,9 @@ class ListenerHealth:
         self.clock = clock
         self.sleep = sleep
         self.workers = {}
+        self.restart = None
         self.activity_at = {}
+        self.failures = {}
         self.codex = None
         self.data = dict(last_sync=_snapshot(local).get('last_sync'))
         self.check()
@@ -102,7 +119,8 @@ class ListenerHealth:
         self.data['last_sync'] = self.clock()
         self.check()
 
-    def workers_started(self, codex, **workers):
+    def workers_started(self, codex, *, restart=None, **workers):
+        self.restart = restart
         self.codex = codex
         self.workers = workers
         for name in workers:
@@ -113,18 +131,31 @@ class ListenerHealth:
         for name in self.workers:
             self.data[name] = 'stopped'
         self.workers.clear()
+        self.failures.clear()
+        self.restart = None
         self.codex = None
         self.check()
 
     def activity(self, name):
+        self.failures.pop(name, None)
         self.activity_at[name] = self.clock()
 
     async def watch(self):
         while True:
             await self.sleep(CHECK_INTERVAL)
-            self.check()
+            self.check(periodic=True)
+            for name, task in self.workers.items():
+                # Allow cancellation cleanup to retain ownership across ticks.
+                # A replacement is safe only once the old task has exited.
+                if self.restart and self.data[name] == "stalled" and not task.cancelling():
+                    task.cancel()
+                if self.restart and task.done():
+                    if not task.cancelled():
+                        task.exception()
+                    self.workers[name] = self.restart(name)
+                    self.activity_at[name] = self.clock()
 
-    def check(self):
+    def check(self, *, periodic=False):
         self.data['checked_at'] = self.clock()
         self.data['codex'] = 'installed' if shutil.which('codex') else 'unavailable'
         for name, task in self.workers.items():
@@ -132,12 +163,16 @@ class ListenerHealth:
                 status = 'exited'
             elif name == 'dispatch' and getattr(self.codex, 'active_turn', False):
                 status = 'active_turn'
+                self.activity(name)
                 self.data['codex'] = 'active'
             elif self.data['checked_at'] - self.activity_at[name] >= STALE_AFTER:
                 status = 'stalled'
             else:
                 status = 'active'
             self.data[name] = status
+            if periodic and status in ('stalled', 'exited'):
+                self.failures[name] = self.failures.get(name, 0) + 1
+        self.data['worker_attention'] = [name for name, count in self.failures.items() if count >= 2]
         with tempfile.NamedTemporaryFile('w', dir=self.local, delete=False) as output:
             json.dump(self.data, output)
         os.replace(output.name, self.local / 'health.json')
