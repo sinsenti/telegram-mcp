@@ -65,7 +65,7 @@ class Progress:
         rows = app.db.execute("""
             SELECT sequence, group_id, r.message_id, json_extract(r.data, '$.topic_id'),
                    account_id, status, random_id, p.message_id, rendered,
-                   started, stage, changed, json_extract(t.data, '$.phase'),
+                   started, stage, changed, coalesce(json_extract(t.data, '$.phase'), json_extract(r.data, '$.outcome.phase')),
                    json_extract(t.data, '$.turn_id'), json_extract(t.data, '$.cancel_request.status')
             FROM request_progress p JOIN trigger_requests r USING(sequence)
             LEFT JOIN tasks t ON t.id=json_extract(r.data, '$.task_id')
@@ -77,7 +77,9 @@ class Progress:
             active = status in ('pending', 'running')
             if active:
                 position += 1
-            if status == 'pending':
+            if active and phase == 'waiting_for_chat':
+                stage = f'Waiting for chat · Queue position {position}'
+            elif status == 'pending':
                 stage = f'Accepted · Queue position {position}'
             elif status == 'running':
                 stage = 'Preparing'

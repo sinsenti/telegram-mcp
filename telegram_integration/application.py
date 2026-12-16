@@ -774,7 +774,7 @@ class Application:
                 raise Blocked('Existing chat no longer belongs to the assigned project: '+placement['reason'])
             observed = placement['observations'][-1]
             if (observed.get('status') or {}).get('type') == 'active':
-                return {'status': 'busy', 'reason': 'Codex chat has active work'}
+                return {'status': 'busy', 'phase': 'waiting_for_chat', 'reason': 'Codex chat has active work'}
         context = await self._context(task,c.get('context_upper_bound'))
         if c.get('context_upper_bound') is not None and any(m.message_id>c['context_upper_bound'] for m in context.messages):
             raise Blocked('Telegram returned context beyond the request boundary')
@@ -879,7 +879,15 @@ class Application:
             if task.get('phase') != 'reporting':
                 try:
                     await self._task_access(task)
-                    task['blocker_report_id'] = await self._send_generated('text',task['group_id'], task['message_id'], 'Blocked: '+str(exc), task['topic_id'])
+                    text = 'Blocked: ' + str(exc)
+                    if c.get('request_sequence') is not None:
+                        if task.get('phase') in ('creating_chat', 'executing'):
+                            text = ('Codex outcome uncertain. Check #status and inspect the original '
+                                    'chat before repeating any work.')
+                        elif task.get('result_status') != 'blocked':
+                            text = 'Codex request blocked. Check #status and inspect the saved task before retrying.'
+                    task['blocker_report_id'] = await self._send_generated(
+                        'text', task['group_id'], task['message_id'], text, task['topic_id'])
                 except Exception as report_exc:
                     task['report_blocker'] = str(report_exc)
         self._save(task)

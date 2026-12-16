@@ -220,6 +220,37 @@ class ProgressTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('Finished', self.edits[-1][2])
 
 
+    async def test_busy_chat_does_not_repeat_stage_edits_on_each_check(self):
+        await self.event(topic_id=2)
+        await self.app.handle({'action': 'dispatch_pending'})
+        observe = self.codex.observe_chat
+
+        async def active(chat, cwd):
+            return dict(await observe(chat, cwd), status={'type': 'active', 'activeFlags': []})
+
+        self.codex.observe_chat = active
+        await self.event(102, topic_id=2)
+        await self.app.handle({'action': 'dispatch_pending'})
+        self.assertIn('Waiting for chat', self.edits[-1][2])
+        count = len(self.edits)
+        await self.app.handle({'action': 'dispatch_pending'})
+        self.assertEqual(len(self.edits), count)
+
+
+    async def test_unconfirmed_execution_has_separate_safe_attention_reply(self):
+        async def run(*args, on_turn_accepted, **kwargs):
+            await on_turn_accepted('turn')
+            raise ConnectionError('/private/state')
+
+        self.codex.run = run
+        await self.event(topic_id=2)
+        await self.app.handle({'action': 'dispatch_pending'})
+        self.assertIn('Outcome uncertain', self.edits[-1][2])
+        self.assertEqual(len(self.results), 1)
+        self.assertIn('#status', self.results[0][2])
+        self.assertNotIn('/private', self.results[0][2])
+
+
 class ProgressAdapterTests(unittest.IsolatedAsyncioTestCase):
     async def test_only_admission_uses_silent_send_and_updates_are_raw_edits(self):
         from test_telegram import Client, TelethonAdapter, functions
