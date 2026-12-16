@@ -220,3 +220,43 @@ The harness edited its three test inputs to remove command markers and
 verified that none remained active. A three-second Telegram rate limit
 during the subsequent privacy check delayed readback. A later read verified
 both topics without resending anything. No queue intervention was needed.
+
+## Connectivity and worker checks at `a787768`
+
+The regular listener and supervisor stayed stopped. The connected checks
+used the original account in read-only mode. No turns, posts, files or
+alerts were requested. The normal queue was not opened for writing.
+
+- **TCP loss.** Aborting only the live test client's TCP transport caused
+  the reconnect loop to open a new connection. It reverified the owner,
+  selected folder and private forum 1.89 seconds after disconnect.
+- **Worker loss.** With a live Telegram connection and disposable state,
+  the test cancelled dispatch at 3.8 seconds and refresh at 62.9 seconds.
+  The health loop detected each exit and replaced the affected worker at
+  the next 60-second check. Dispatch resumed by 61.9 seconds. Refresh
+  completed a fresh catch-up by 152.6 seconds. Each unaffected worker
+  remained alive. The harness suppressed readiness posts and live events,
+  fetched history but discarded all observations, and executed no work.
+  Neither worker needed manual recovery.
+
+### Simulated suspend only
+
+The laptop stayed awake. Three offline runs advanced the test clock
+and delayed scheduling during a scripted turn. Each recovered R2 while
+R1 was active, rejected replays of both requests and excluded an offline
+edit R3 that added the marker. Each finished R1 then R2 in one chat,
+with two turns, two text replies and two files. No intervention was needed.
+
+A 60-second gap left both workers healthy. After a 300-second gap, running
+the health check before refresh briefly marked refresh stalled, then
+exited with attention, before automatic replacement. Running refresh first
+avoided the warning. Both workers ended active in all three trials. These
+runs do not establish OS wake behavior or live notification delivery.
+
+### Desktop baseline
+
+With Desktop left open, the installed CLI 0.177.4 used a disposable home
+and a loopback provider. A fresh CLI process resumed C1 with the first
+answer in the second input. A separate history read confirmed T1 and T2
+completed once each. Two provider requests, zero Telegram deliveries.
+This baseline does not verify closing or quitting Desktop.
