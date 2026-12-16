@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from time import monotonic
 
 from .commands import command_source
+from .contracts import numbered_pages
 
 
 def display(value, fallback):
@@ -17,17 +18,10 @@ def choice_pages(choices, noun, label):
     names = [display(item[label], noun.title()) for item in choices]
     counts = Counter(names)
     heading = f'Reply directly with a {noun} number within 10 minutes'
-    text = heading
-    first = 1
-    for item, name in zip(choices, names):
+    for index, (item, name) in enumerate(zip(choices, names)):
         if counts[name] > 1:
-            name += ' · ' + display(item[f'{noun}_id'][-8:], 'ID hidden')
-        line = f"\n{item['choice']}. {name}"
-        if len((text + line).encode('utf-16-le')) > 8192:
-            yield text, range(first, item['choice'])
-            text, first = heading, item['choice']
-        text += line
-    yield text, range(first, len(choices) + 1)
+            names[index] += ' · ' + display(item[f'{noun}_id'][-8:], 'ID hidden')
+    return numbered_pages(heading, names)
 
 
 @dataclass(frozen=True)

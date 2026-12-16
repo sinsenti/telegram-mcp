@@ -206,3 +206,15 @@ class CancellationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.states(), [(101, 'pending')])
         await self.app.handle({'action': 'monitor_refresh'})
         self.assertEqual(await self.states(), [(101, 'cancelled')])
+
+    async def test_cancel_selection_is_bound_to_a_telegram_sized_page(self):
+        for identity in range(101, 351):
+            await self.app.handle(self.event(identity, '#codex task'))
+        await self.app.handle(self.event(351, '#cancel'))
+        pages = [text for _, reply, text, _ in self.sent if reply == 351]
+        self.assertTrue(all(len(page.encode('utf-16-le')) <= 8000 for page in pages))
+        self.assertIn('250. Request 350', pages[-1])
+        await self.app.handle(self.event(401, '250', reply=202))
+        self.assertEqual((await self.states())[-1], (350, 'pending'))
+        await self.app.handle(self.event(402, '250', reply=201 + len(pages)))
+        self.assertEqual((await self.states())[-1], (350, 'cancelled'))

@@ -5,7 +5,7 @@ import secrets
 import uuid
 from pathlib import Path
 from .attachments import digest
-from .contracts import Blocked, FrozenDocument
+from .contracts import Blocked, FrozenDocument, fits_telegram
 
 class Outgoing:
     def __init__(self, app):
@@ -60,6 +60,8 @@ class Outgoing:
             method=app.telegram.create_reference if kind=='reference' else getattr(app.telegram,'send_'+kind)
             replayable='random_id' in inspect.signature(method).parameters
             stored=list(args)
+            if kind in ("text", "reference") and not fits_telegram(stored[1]):
+                raise Blocked("Text exceeds Telegram message limit")
             if kind=='document':
                 stored[1]=str(Path(stored[1]).absolute())
             original_sha256=(document_sha256 or digest(stored[1])) if kind=='document' else None

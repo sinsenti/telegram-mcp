@@ -247,7 +247,7 @@ class RoutingCommandTests(unittest.IsolatedAsyncioTestCase):
                       for i in range(1, 81)]
         await self.event(101, '#link')
         pages = [text for _, reply, text, _ in self.sent if reply == 101]
-        self.assertTrue(all(len(page.encode('utf-16-le')) <= 8192 for page in pages))
+        self.assertTrue(all(len(page.encode('utf-16-le')) <= 8000 for page in pages))
         self.assertIn('80. Chat 80', pages[-1])
         self.assertNotEqual((await self.event(301, '80', reply=202))['status'], 'linked')
         result = await self.event(302, '80', reply=200 + len(self.sent))

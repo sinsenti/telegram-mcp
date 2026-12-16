@@ -4,6 +4,7 @@ import time
 
 from . import interruption
 from .commands import command_source
+from .contracts import numbered_pages
 from .retry import retry, retry_candidates
 
 
@@ -62,8 +63,10 @@ async def dispatch(app, event, command):
     prompts = app.monitoring.request_prompts
     selection = command is None
     if selection:
-        for scope, (prompt, expiry, targets) in prompts.items():
-            if scope[:2] == (group, source.topic_id) and source.reply_to_id == prompt:
+        for scope, pages in prompts.items():
+            if scope[:2] == (group, source.topic_id) and source.reply_to_id in pages:
+                prompt = source.reply_to_id
+                expiry, targets, numbers = pages[prompt]
                 break
         else:
             return None
@@ -71,7 +74,7 @@ async def dispatch(app, event, command):
         if expiry <= time.monotonic() or event["kind"] != 'new_message' or message <= prompt or not fresh(event):
             return {'status': 'ignored'}
         number = source.text.strip()
-        if len(number) > 6 or not 1 <= int(number) <= len(targets):
+        if len(number) > 6 or int(number) not in numbers:
             return {'status': 'ignored'}
         command = scope[2]
         targets = [targets[int(number) - 1]]
@@ -88,13 +91,14 @@ async def dispatch(app, event, command):
     if not targets:
         text = f'No eligible request for {command} in this topic.'
     elif not selection and (len(targets) > 1 or not fresh(event) or targets[0].get('confirm')):
-        lines = [f"Reply with a number within ten minutes to confirm {command} for that request."]
-        for i, target in enumerate(targets, 1):
-            label = target.get('label', f"Request {target['message_id']}")
-            lines.append(f"{i}. {label}")
-        prompt = await app._send_generated('text', group, message, '\n'.join(lines),
-                                           source.topic_id, operation_key=key)
-        prompts[scope] = int(prompt), time.monotonic() + 600, targets
+        heading = f"Reply with a number within ten minutes to confirm {command} for that request."
+        labels = [t.get('label', f"Request {t['message_id']}") for t in targets]
+        pages = {}
+        for index, (text, numbers) in enumerate(numbered_pages(heading, labels)):
+            prompt = await app._send_generated('text', group, message, text, source.topic_id,
+                                               operation_key=key if index == 0 else f'{key}:{index}')
+            pages[int(prompt)] = time.monotonic() + 600, targets, numbers
+        prompts[scope] = pages
         return {'status': 'request_choice'}
     else:
         if command == '#retry':

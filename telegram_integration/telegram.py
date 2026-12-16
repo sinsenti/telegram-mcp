@@ -7,7 +7,7 @@ from urllib.parse import urlparse, parse_qs
 from dataclasses import replace
 from telethon import errors, utils
 from telethon.tl import functions, types
-from .contracts import Blocked, MissingMessage, Context, Message, Attachment, GroupMetadata, FrozenDocument
+from .contracts import fits_telegram, Blocked, MissingMessage, Context, Message, Attachment, GroupMetadata, FrozenDocument
 
 class TelethonAdapter:
     def __init__(self, client):
@@ -377,7 +377,7 @@ class TelethonAdapter:
     async def send_text(self, group_id, message_id, text, topic_id, *, random_id=None, silent=False):
         peer=await self._peer(group_id)
         # Explanation is intentionally short; result body goes into the Markdown file.
-        if len(text)>4000:
+        if not fits_telegram(text):
             raise Blocked('Explanation is too long for Telegram; inspect local result')
         random_id=secrets.randbits(63) if random_id is None else random_id
         result=await self.client(functions.messages.SendMessageRequest(peer=peer,message=text,silent=silent,
@@ -435,7 +435,7 @@ class TelethonAdapter:
 
     async def edit_reference(self, group_id, topic_id, message_id, text):
         await self._reference_message(group_id,topic_id,message_id)
-        if len(text)>4000:
+        if not fits_telegram(text):
             raise Blocked('Full chat reference exceeds Telegram message limit')
         peer=await self._peer(group_id)
         try:

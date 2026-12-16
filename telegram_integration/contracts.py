@@ -153,3 +153,19 @@ def attempt_identity(task):
     return {key: task.get(key) for key in (
         'task_id', 'run', 'message_id', 'chat_id', 'client_request_id', 'initiated_by',
     )}
+
+
+def fits_telegram(text):
+    return len(text.encode('utf-16-le')) <= 8000
+
+
+def numbered_pages(heading, labels):
+    text = heading
+    first = 1
+    for number, label in enumerate(labels, 1):
+        line = f"\n{number}. {label}"
+        if not fits_telegram(text + line):
+            yield text, range(first, number)
+            text, first = heading, number
+        text += line
+    yield text, range(first, len(labels) + 1)
