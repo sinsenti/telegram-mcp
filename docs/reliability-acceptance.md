@@ -352,5 +352,21 @@ case had one finalized receipt and a byte-for-byte match on the document.
 A separate host Wi-Fi attempt expired without a radio change. The first
 scripted fixture also omitted required evidence for a prior attachment,
 so the application blocked that result. The corrected fixture isolated
-the fresh input. Actual host Wi-Fi loss during a turn remains pending.
+the fresh input for the successful run below.
 Live sign-in expiry and folder revocation are deferred to #56 and #57.
+
+### Host Wi-Fi loss during execution at `4bd42f7`
+
+With the regular listener stopped, the owner disabled Wi-Fi during a
+scripted turn in an isolated queue using real Telegram. The turn returned
+5.02 seconds later while the radio was off. Reporting blocked and the
+application saved one result. No manual restart or retry was needed.
+
+The first network restoration callback arrived 67.96 seconds after the
+recorder observed Wi-Fi off. Two callbacks fired. The test reverified
+private access 3.39 seconds after the first callback and finalized the
+receipt after 7.85 seconds. Both recovery passes reported completion.
+Telegram readback confirmed one finalized receipt, one result reply and
+one byte-for-byte matching document from one execution. This verifies
+delivery after offline completion. A live model provider was outside
+the test.
