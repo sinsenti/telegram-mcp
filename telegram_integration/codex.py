@@ -1,12 +1,14 @@
 """Local app-server launcher. Configured model and permission policy are inherited."""
 import asyncio
 import hashlib
+import time
 from contextlib import asynccontextmanager
 import json
 from pathlib import Path
 from dataclasses import asdict
 from copy import deepcopy
 
+from .approvals import supported
 from .authorization import API_KEY_MODE, CodexAuthorizationRequired
 from .contracts import InterruptRejected, TurnInterrupted, Blocked, ChatBusy, StartRefused, RunResult, InputEvidence, TurnObservation, ResultArtifact
 
@@ -44,12 +46,70 @@ class _Connection:
         self.pending = {}
         self.turn_lifecycle = {}
         self.turn_waiters = {}
+        self.reviewer = None
+        self.accepted = asyncio.Event()
+        self.reviews_by_request = {}
+        self.open_reviews = set()
+        self.reviews_by_item = {}
         self.reader = asyncio.create_task(self._read())
         self.failure = None
 
     async def send(self, message):
         self.process.stdin.write((json.dumps(message) + '\n').encode())
         await self.process.stdin.drain()
+
+    async def _review(self, message):
+        identity, params = message['id'], message['params']
+        failed = False
+        try:
+            if not supported(params, self.cwd):
+                raise Blocked('Unsupported command')
+            if not 0 < params['startedAtMs'] <= time.time() * 1000:
+                raise Blocked('Invalid request timestamp')
+            await self.accepted.wait()
+            if (params['threadId'], params['turnId']) != self.scope:
+                raise Blocked('Unrelated Codex request')
+            decision = await self.reviewer(params)
+            choices = params.get('availableDecisions')
+            if decision == 'decline' and choices and 'decline' not in choices:
+                decision = 'cancel'
+            if (decision not in ('accept', 'decline', 'cancel')
+                    or choices is not None and decision not in choices):
+                raise Blocked('Invalid decision')
+        except Exception:
+            failed = True
+            decision = 'cancel'
+        # A cancelled dependency can finish cleanup by returning normally.
+        if (asyncio.current_task().cancelling() or self.failure
+                or self.process.returncode is not None):
+            return
+        if self.reviewer is None:
+            decision, failed = 'cancel', True
+        try:
+            await self.send({'id': identity, 'result': {'decision': decision}})
+        except Exception:
+            failed = True
+        if failed:
+            await self.events.put(Blocked('Codex permission review unavailable. Inspect the chat.'))
+
+    def _review_finished(self, job):
+        self.open_reviews.discard(job)
+        self.events.put_nowait(None)
+
+    def stop_reviews(self):
+        self.reviewer = None
+        # A review may itself observe folder removal and request the interrupt.
+        # Let that caller record the outcome before refusing its command.
+        for job in self.open_reviews:
+            if job is not asyncio.current_task():
+                job.cancel()
+
+    @staticmethod
+    def _retire_review(index, identity):
+        # Keep a tombstone even if completion arrived before the request.
+        job = index.setdefault(identity, None)
+        if job:
+            job.cancel()
 
     async def _read(self):
         try:
@@ -59,16 +119,38 @@ class _Connection:
                     raise Blocked('Codex disconnected; its external outcome needs inspection before retry.')
                 message = json.loads(line)
                 if 'method' in message and 'id' in message:
-                    if message['method'].endswith('/requestApproval'):
-                        await self.send({'id':message['id'],'result':{'decision':'cancel'}})
+                    if self.reviewer and message['method'] == 'item/commandExecution/requestApproval':
+                        identity = message['id']
+                        item = message['params'].get('itemId')
+                        if (type(identity) not in (str, int) or identity == ''
+                                or identity in self.reviews_by_request or item in self.reviews_by_item):
+                            raise Blocked('Ambiguous Codex permission request.')
+                        job = asyncio.create_task(self._review(message))
+                        self.reviews_by_request[identity] = self.reviews_by_item[item] = job
+                        self.open_reviews.add(job)
+                        job.add_done_callback(self._review_finished)
+                        self.events.put_nowait(None)
+                        continue
+                    self.stop_reviews()
+                    if message['method'] in ('item/commandExecution/requestApproval', 'item/fileChange/requestApproval'):
+                        await self.send({'id': message['id'], 'result': {'decision': 'cancel'}})
+                    elif message['method'] == 'item/permissions/requestApproval':
+                        await self.send({'id': message['id'], 'result': {'permissions': {}, 'scope': 'turn'}})
                     else:
                         await self.send({'id':message['id'],'error':{'code':-32601,'message':'Interactive request requires human attention'}})
-                    reason = message.get('params',{}).get('reason') or message['method']
-                    raise Blocked(f'Codex requires human attention: {reason}. Inspect this chat before continuing.')
+                    raise Blocked('Codex requires human attention. Inspect the chat before continuing.')
+                if message.get('method') == 'item/completed':
+                    item = message['params'].get('item') or {}
+                    if isinstance(item, dict) and item.get('type') == 'commandExecution':
+                        self._retire_review(self.reviews_by_item, item.get('id'))
+                if message.get('method') == 'serverRequest/resolved':
+                    self._retire_review(self.reviews_by_request, message['params']['requestId'])
                 if message.get('method') in ('turn/started','turn/completed'):
                     params=message.get('params',{})
                     turn=params.get('turn',{})
                     key=(params.get('threadId'),turn.get('id'))
+                    if message['method'] == 'turn/completed' and key == getattr(self, 'scope', key):
+                        self.stop_reviews()
                     self.turn_lifecycle[key]=turn.get('status') or ('inProgress' if message['method']=='turn/started' else 'unknown')
                     self.turn_waiters.setdefault(key,asyncio.Event()).set()
                 if 'id' in message and message['id'] in self.pending:
@@ -79,6 +161,7 @@ class _Connection:
         except asyncio.CancelledError:
             pass
         except Exception as exc:
+            self.stop_reviews()
             self.failure = exc if isinstance(exc,Blocked) else Blocked('Codex returned an invalid protocol response.')
             for future in self.pending.values():
                 if not future.done(): future.set_exception(self.failure)
@@ -90,8 +173,9 @@ class _Connection:
         for future in self.pending.values():
             if not future.done(): future.set_exception(self.failure)
         for waiter in self.turn_waiters.values(): waiter.set()
+        self.stop_reviews()
         self.reader.cancel()
-        await asyncio.gather(self.reader,return_exceptions=True)
+        await asyncio.gather(self.reader, *filter(None, self.reviews_by_request.values()), return_exceptions=True)
 
     async def request(self, method, params):
         if self.failure: raise self.failure
@@ -111,8 +195,9 @@ class _Connection:
                     raise ChatBusy('Codex chat has an active writer. No turn was submitted.')
                 if method == 'turn/start':
                     raise Blocked('Codex rejected the start. Inspect the original chat before retrying.')
-                error = InterruptRejected if method == 'turn/interrupt' else Blocked
-                raise error(f"Codex rejected {method}: {message['error'].get('message','unknown error')}")
+                if method == 'turn/interrupt':
+                    raise InterruptRejected('Codex rejected the interruption. Inspect the original chat.')
+                raise Blocked(f"Codex rejected {method}: {message['error'].get('message','unknown error')}")
             return message['result']
         except TimeoutError as exc:
             raise Blocked('Codex timed out; its external outcome needs inspection before retry.') from exc
@@ -133,12 +218,20 @@ class _Connection:
             raise InterruptRejected(f'Codex turn {turn_id} already {status or "unknown"}; interruption was not sent')
 
     async def next_event(self):
-        try:
-            message = await asyncio.wait_for(self.events.get(),self.timeout)
-        except TimeoutError as exc:
-            raise Blocked('Codex timed out; its external outcome needs inspection before retry.') from exc
-        if isinstance(message,Exception): raise message
-        return message
+        # Review transitions wake an existing wait. Restart the normal idle
+        # timer only once the last live request has been answered or withdrawn.
+        while True:
+            timeout = None if self.open_reviews else self.timeout
+            try:
+                message = await asyncio.wait_for(self.events.get(), timeout)
+            except TimeoutError as exc:
+                if self.open_reviews:
+                    continue
+                raise Blocked('Codex timed out; its external outcome needs inspection before retry.') from exc
+            if isinstance(message, Exception):
+                raise message
+            if message is not None:
+                return message
 
 
 class CodexAppServer:
@@ -286,7 +379,7 @@ class CodexAppServer:
                 await connection.request('thread/resume', {'threadId': chat_id, 'cwd': str(cwd)})
                 yield connection
 
-    async def run(self, chat_id: str, cwd: Path, prompt: str, inputs=(), *, project_id=None, allow_legacy=False, client_request_id=None, on_turn_accepted=None, on_commentary=None, output_directory: Path | None = None) -> RunResult:
+    async def run(self, chat_id: str, cwd: Path, prompt: str, inputs=(), *, project_id=None, allow_legacy=False, client_request_id=None, on_turn_accepted=None, on_commentary=None, on_approval=None, output_directory: Path | None = None) -> RunResult:
         # An unstarted chat has no persisted turn history yet. Only this retained
         # creation connection proves that we have never sent its first turn.
         newly_created = chat_id in self._pending
@@ -357,6 +450,9 @@ Mention preserved excluded inputs in the explanation and Markdown result.
             }
             if client_request_id is not None:
                 params['clientUserMessageId'] = client_request_id
+            if project_id and thread.get('projectId') == project_id:
+                connection.cwd = str(cwd)
+                connection.reviewer = on_approval
             result = await connection.request('turn/start',params)
             turn_id = result['turn']['id']
             if not isinstance(turn_id,str) or not turn_id:
@@ -366,6 +462,11 @@ Mention preserved excluded inputs in the explanation and Markdown result.
                 if on_turn_accepted is not None:
                     await on_turn_accepted(turn_id)
                 turn = result['turn']
+                if turn.get('status') == 'inProgress':
+                    connection.scope = (chat_id, turn_id)
+                    connection.accepted.set()
+                else:
+                    connection.stop_reviews()
                 if turn.get('status') == 'completed':
                     if turn.get('itemsView') == 'full':
                         texts=[item.get('text') for item in turn.get('items',[]) if item.get('type')=='agentMessage' and item.get('phase')!='commentary']
@@ -377,7 +478,7 @@ Mention preserved excluded inputs in the explanation and Markdown result.
                     raise TurnInterrupted(turn_id)
                 if turn.get("status") == "failed":
                     _check_authorization(turn.get("error"))
-                    raise Blocked(f'Codex turn {turn_id} {turn["status"]}: {turn.get("error")}')
+                    raise Blocked("Codex turn failed. Inspect the chat.")
                 return await self._wait_result(connection, chat_id, turn_id, on_commentary)
             finally:
                 self._active.pop(chat_id,None)
@@ -429,7 +530,7 @@ The integration separately sends your Markdown summary; do not list a duplicate 
                     raise TurnInterrupted(turn_id)
                 if turn.get('status') != 'completed':
                     _check_authorization(turn.get('error'))
-                    raise Blocked(f'Codex turn {turn_id} {turn.get("status")}: {turn.get("error")}')
+                    raise Blocked("Codex turn did not complete. Inspect the chat.")
                 break
         return self._parse_result(final_text,turn_id)
 
@@ -535,5 +636,6 @@ The integration separately sends your Markdown summary; do not list a duplicate 
         active=self._active.get(chat_id)
         if active is None or active[0]!=turn_id:
             raise InterruptRejected('No live owned Codex connection for this exact turn; cross-process interruption is unverified')
+        active[1].stop_reviews()
         await active[1].wait_turn_ready(chat_id,turn_id)
         await active[1].request('turn/interrupt',{'threadId':chat_id,'turnId':turn_id})
