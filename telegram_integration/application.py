@@ -6,7 +6,7 @@ import os
 import sqlite3
 import stat
 import uuid
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from .authorization import TELEGRAM_ERRORS, require_sign_in
 from .contracts import Blocked, CodexAdapter, TelegramAdapter, TaskInput
@@ -168,7 +168,10 @@ class Application:
         if len({m.message_id for m in context.messages}) != len(context.messages):
             raise Blocked('Telegram returned duplicate context identities')
         await self._access(group)
-        return context
+        messages = self.monitoring.task_messages(context.messages)
+        if not any(m.message_id == message for m in messages):
+            raise Blocked("Operational messages cannot be task instructions")
+        return replace(context, messages=messages)
 
     async def _page(self, identity, offset, page_size):
         saved = self._selection(identity)
@@ -449,6 +452,7 @@ class Application:
             raise Blocked('Chat linking requires a Telegram topic')
         normalized = {'group_id':message.group_id,'topic_id':message.topic_id}
         if text.lower() == '#link':
+            self.monitoring.remember_control(message.group_id, message.message_id)
             return await self._link(normalized)
         self.db.execute('CREATE TABLE IF NOT EXISTS topic_choices (group_id INTEGER, topic_id INTEGER, choice_id TEXT, PRIMARY KEY(group_id,topic_id))')
         row = self.db.execute('SELECT choice_id FROM topic_choices WHERE group_id=? AND topic_id=?',(message.group_id,message.topic_id)).fetchone()

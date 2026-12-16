@@ -16,6 +16,7 @@ import time
 _EVENTS = frozenset("""
     monitor_enable monitor_refresh monitor_catch_up sync_references recover
     dispatch_pending new_message edited_message folder_changed telegram_send_ack
+    dispatch_worker refresh_worker
 """.split())
 _STATUSES = frozenset("""
     monitoring caught_up synchronized recovered confirmed pending admitted duplicate
