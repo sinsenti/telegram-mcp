@@ -16,6 +16,7 @@ class AdmissionDisposition(StrEnum):
 class Monitoring:
     def __init__(self, app):
         self.app=app
+        self.recovery_due=False
         app.db.executescript('''
             CREATE TABLE IF NOT EXISTS monitoring_groups (group_id INTEGER PRIMARY KEY, cutoff INTEGER, status TEXT);
             CREATE TABLE IF NOT EXISTS trigger_requests (sequence INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER, group_id INTEGER, message_id INTEGER, data TEXT, status TEXT, UNIQUE(account_id,group_id,message_id));
@@ -48,7 +49,7 @@ class Monitoring:
             app.db.execute("UPDATE trigger_requests SET data=? WHERE sequence=? AND status='running'",(json.dumps(request),sequence))
 
     def update_matching_delivery_outcome(self, task):
-        """Finish only the request blocked on delivery of this exact task run."""
+        """Finish only the request blocked on this exact recovered task run."""
         if task.get('status') != 'finished' or task.get('phase') != 'complete':
             return
         app=self.app
@@ -60,7 +61,7 @@ class Monitoring:
                         and previous.get('task_id') == task['task_id']
                         and previous.get('run') == task['run']
                         and previous.get('status') == 'blocked'
-                        and previous.get('phase') == 'reporting'):
+                        and previous.get('phase') in ('captured','terminal_result','reporting')):
                     request['outcome']=task
                     app.db.execute("UPDATE trigger_requests SET status='finished',data=? WHERE sequence=? AND status='blocked'",(json.dumps(request),sequence))
 
@@ -137,6 +138,10 @@ class Monitoring:
                     if group not in groups:
                         app.db.execute("UPDATE monitoring_groups SET status='disabled' WHERE group_id=?",(group,))
                         app.db.execute("UPDATE trigger_requests SET status='paused' WHERE group_id=? AND status='pending'",(group,))
+            if c['action']=='monitor_refresh':
+                # Defer the pass to the execution owner. Refresh can occur
+                # during a turn and must not wait on (or close) its adapter.
+                self.recovery_due=True
             return await self.handle({'action':'monitor_status'})
         if c['action']=='telegram_event':
             group=int(c['group_id']); message=int(c['message_id'])
@@ -268,6 +273,14 @@ class Monitoring:
     async def dispatch(self):
         app=self.app
         await self.reconcile_blockers()
+        if self.recovery_due:
+            from .recovery import Recovery
+            self.recovery_due=False
+            recovered=await Recovery(app).recover()
+            for task in recovered['tasks']:
+                if task.get('status')!='blocked': continue
+                if task.get('phase') in ('creating_chat','executing') and task.get('owner_guidance'):
+                    return {'status':'blocked','task_id':task['task_id'],'reason':task['owner_guidance']}
         if self.requires_recovery():
             return {'status':'blocked','reason':'A previous request is still running or requires recovery before queued work can start'}
         row=app.db.execute("SELECT sequence,group_id,message_id,data FROM trigger_requests WHERE status='pending' ORDER BY sequence LIMIT 1").fetchone()
