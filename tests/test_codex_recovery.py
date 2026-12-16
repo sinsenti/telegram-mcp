@@ -129,8 +129,9 @@ class RecoveryWireTests(unittest.IsolatedAsyncioTestCase):
             async def accepted(turn_id):
                 await adapter.interrupt_turn('known-chat',root,turn_id)
             try:
-                with self.assertRaisesRegex(Blocked,'wanted-turn interrupted'):
+                with self.assertRaisesRegex(Blocked,'wanted-turn interrupted') as stopped:
                     await adapter.run('known-chat',root,'Stop this run',client_request_id='request-uuid',on_turn_accepted=accepted)
+                self.assertEqual(stopped.exception.turn_id, 'wanted-turn')
                 requests=[json.loads(line)['method'] for line in (root/'requests.jsonl').read_text().splitlines()]
                 self.assertEqual(requests.count('turn/interrupt'),1)
             finally: await adapter.aclose()
