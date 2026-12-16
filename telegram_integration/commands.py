@@ -3,12 +3,13 @@
 from .contracts import MissingMessage
 
 READ_ONLY = {'#help'}
-REQUEST_ACTIONS = {'#cancel'}
+REQUEST_ACTIONS = {'#cancel', '#retry'}
 
 CONTROL_HELP = "#help — Show Codex Control commands."
 
 HELP = """#help — Show these examples.
 #codex Write a greeting — Queue work in this topic.
+#retry — Reply to a failed request to retry its saved inputs or finish delivery.
 #cancel — Cancel a queued request here, or reply to a request with #cancel.
 #link — Choose an existing Codex chat for this topic."""
 

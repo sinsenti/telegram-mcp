@@ -3,6 +3,7 @@ from datetime import datetime, timedelta, timezone
 import time
 
 from .contracts import MissingMessage
+from .retry import retry, retry_candidates
 
 
 async def cancel_candidates(app, source):
@@ -74,7 +75,8 @@ async def dispatch(app, event, command):
         targets = [targets[int(number) - 1]]
     else:
         scope = group, source.topic_id, command
-        targets = await cancel_candidates(app, source)
+        candidates = retry_candidates if command == '#retry' else cancel_candidates
+        targets = await candidates(app, source)
         if source.reply_to_id not in (None, source.topic_id):
             targets = [t for t in targets if t['message_id'] == source.reply_to_id]
 
@@ -93,6 +95,7 @@ async def dispatch(app, event, command):
         prompts[scope] = int(prompt), time.monotonic() + 600, targets
         return {'status': 'request_choice'}
     else:
-        text = await cancel(app, targets[0])
+        apply = retry if command == '#retry' else cancel
+        text = await apply(app, targets[0])
     await app._send_generated('text', group, message, text, source.topic_id, operation_key=key)
     return {'status': 'answered'}
