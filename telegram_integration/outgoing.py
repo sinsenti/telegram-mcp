@@ -18,9 +18,28 @@ class Outgoing:
                 json_extract(data,'$.group_id'), CAST(json_extract(data,'$.message_id') AS INTEGER)
             ) WHERE id GLOB 'task:*:run:*'
         """)
+        # A later turn in the same topic reuses the task row. Keep the
+        # revocation tied to each send even when that task advances.
+        app.db.execute("""
+            CREATE TEMP VIEW admission_holds AS
+            SELECT send.group_id FROM generated_sends AS send
+            LEFT JOIN outgoing_operations AS op ON op.id=send.id
+            WHERE send.status!='confirmed' AND NOT (
+                json_extract(op.data,'$.kind') IS 'document'
+                AND json_extract(op.data,'$.revoked') IS 1
+            )
+        """)
         # Old uncertain rows have no payload/random ID and must continue blocking.
         if hasattr(app.telegram,'set_outgoing_observer'):
             app.telegram.set_outgoing_observer(self.acknowledge)
+
+    def revoke_task_sends(self, group):
+        """Keep unacknowledged sends for manual recovery, never automatic retry."""
+        self.app.db.execute("""
+            UPDATE outgoing_operations SET data=json_set(data,'$.revoked',1)
+            WHERE id IN (SELECT id FROM generated_sends
+                         WHERE group_id=? AND status!='confirmed' AND id GLOB 'task:*:run:*')
+        """, (group,))
 
     def is_result(self, group, message):
         return self.app.db.execute("""
@@ -55,6 +74,7 @@ class Outgoing:
 
     async def send(self, kind, group, args, key=None, *, document_sha256=None):
         app=self.app
+        start_epoch = app.folder_access.state(group)[0]
         identity=key or uuid.uuid4().hex
         row=app.db.execute('SELECT data FROM outgoing_operations WHERE id=?',(identity,)).fetchone()
         if row:
@@ -97,6 +117,8 @@ class Outgoing:
         send_args=list(args)
         if kind=='document':
             send_args[1]=FrozenDocument.capture(args[1],operation['sha256'])
+        if identity.startswith('task:'):
+            app._check_epoch(group, start_epoch)
         if 'epoch' in operation and operation['epoch'] != app.folder_access.state(group)[0]:
             raise Blocked('Telegram access changed before operation could be confirmed.')
         if not row:
@@ -131,7 +153,8 @@ class Outgoing:
                 except Blocked:
                     outcomes.append({'operation_id':identity,'status':'blocked','reason':'Task owner is unavailable; inspect before replaying'})
                     continue
-                if task.get('status')=='paused':
+                if (operation.get('revoked') or task.get('status')=='paused'
+                        or not identity.startswith(f"task:{owner[1]}:run:{task.get('run')}:")):
                     outcomes.append({'operation_id':identity,'status':'paused','reason':'Paused task requires explicit known-result delivery after readiness'})
                     continue
             try:

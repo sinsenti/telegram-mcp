@@ -253,7 +253,7 @@ class Monitoring:
             elif command in commands.REVIEWS:
                 if app.outgoing.possible_echo(group, c['text']):
                     reason = 'Possible generated decision'
-            elif app.db.execute("SELECT 1 FROM generated_sends WHERE group_id=? AND status!='confirmed'",(group,)).fetchone():
+            elif app.db.execute("SELECT 1 FROM admission_holds WHERE group_id=?",(group,)).fetchone():
                 disposition=AdmissionDisposition.HELD
                 reason='Unresolved integration send; waiting for reconciliation'
                 # Recover outstanding operations before classifying a possible
@@ -312,8 +312,8 @@ class Monitoring:
     async def release_confirmed(self):
         """Drain at most 100 original observations per command, in source order.
 
-        A confirmed outgoing identity permits normal admission again; uncertain
-        outcomes still require reconciliation. Reuse freshness, access, activation
+        Only sends that could be mistaken for incoming commands need to
+        hold admission. Reuse freshness, access, activation
         and dedup policy, without replaying interactive chat commands or execution.
         The listener's dispatch ticks also drain known holds after restart.
         """
@@ -321,8 +321,7 @@ class Monitoring:
         rows=app.db.execute("""
             SELECT group_id,message_id,data FROM held_events AS held
             WHERE NOT EXISTS (
-                SELECT 1 FROM generated_sends AS sends
-                WHERE sends.group_id=held.group_id AND sends.status!='confirmed'
+                SELECT 1 FROM admission_holds WHERE admission_holds.group_id=held.group_id
             ) ORDER BY group_id,message_id LIMIT 100
         """).fetchall()
         for group,message,data in rows:

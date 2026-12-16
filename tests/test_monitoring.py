@@ -486,6 +486,90 @@ asyncio.run(main())
         self.assertEqual((await self.app.handle(dict(action='task',destination='project',group_id=10,message_id=103)))['status'],'blocked')
         self.assertEqual(len(self.codex.created),1)
 
+    async def test_revocation_during_upload_identity_check_prevents_a_late_send(self):
+        from telegram_integration.contracts import Message
+        groups = {10}
+        checks = []
+        uploads = []
+
+        async def allowed(folder):
+            return groups.copy()
+
+        async def message(group, identity):
+            return Message(group, identity, '#codex greeting', topic_id=2)
+
+        async def identity():
+            checks.append(True)
+            if len(checks) == 2:
+                groups.clear()
+                await self.app.handle(dict(action='folder_changed'))
+            return 77
+
+        async def reply(group, source, text, topic):
+            if source is not None:
+                self.telegram.self_id = identity
+            return '100' if source is None else '201'
+
+        async def upload(group, source, document, topic):
+            uploads.append(source)
+            return '202'
+
+        self.telegram.allowed_groups = allowed
+        self.telegram.message = message
+        self.telegram.send_text = reply
+        self.telegram.send_document = upload
+        await self.app.handle(dict(action='monitor_enable'))
+        await self.event(101)
+        result = await self.app.handle(dict(action='dispatch_pending'))
+        self.assertEqual(result['status'], 'paused')
+        self.assertEqual(uploads, [])
+        groups.add(10)
+        await self.app.handle(dict(action='monitor_refresh'))
+        self.assertEqual((await self.event(301))['status'], 'admitted')
+
+    async def test_restored_group_accepts_fresh_work_after_interrupted_file_delivery(self):
+        from telegram_integration.contracts import Context, Message
+        groups = {10}
+        async def allowed(folder):
+            return groups.copy()
+        async def message(group, identity):
+            return Message(group, identity, '#codex greeting', topic_id=2)
+        async def context(group, identity, scope, **kwargs):
+            return Context((await message(group, identity),))
+        async def lost_upload(*args, random_id=None):
+            raise ConnectionError('Upload not acknowledged')
+        self.telegram.context = context
+        self.telegram.allowed_groups = allowed
+        self.telegram.message = message
+        uploads = []
+        async def upload(group, source, document, topic, *, random_id=None):
+            uploads.append(source)
+            return str(400 + len(uploads))
+        self.telegram.send_document = lost_upload
+        await self.app.handle(dict(action='monitor_enable'))
+        await self.event(101)
+        result = await self.app.handle(dict(action='dispatch_pending'))
+        self.assertEqual(result.get('phase'), 'reporting', result)
+        self.assertEqual((await self.event(102))['status'], 'held')
+        groups.clear()
+        await self.app.handle(dict(action='folder_changed'))
+        groups.add(10)
+        self.telegram.send_document = upload
+        async def latest(group):
+            return 200
+        self.telegram.latest_message_id = latest
+        await self.app.handle(dict(action='monitor_refresh'))
+        await self.app.handle(dict(action='recover'))
+        self.assertEqual((await self.event(301))['status'], 'admitted')
+        self.assertEqual((await self.app.handle(dict(action='dispatch_pending')))['status'], 'finished')
+        await self.app.handle(dict(action='reconcile_reports'))
+        self.assertEqual(uploads, [301])
+        status = await self.app.handle(dict(action='monitor_status'))
+        self.assertEqual([r['status'] for r in status['requests']], ['paused', 'finished'])
+        self.assertEqual(status['held_events'], [])
+        self.assertEqual(sum(send['status'] == 'uncertain' for send in status['generated_sends']), 1)
+        self.assertEqual((await self.event(302))['status'], 'admitted')
+
     async def test_removal_during_execution_keeps_result_paused_and_readd_needs_fresh_request(self):
         from telegram_integration.application import Application
         from telegram_integration.contracts import Message, RunResult
