@@ -16,11 +16,11 @@
 
 ### Issue tracker
 
-Specs and tickets live as local Markdown files under `.scratch/`. Before reading or writing specs or tickets, read `docs/agents/issue-tracker.md`.
+Track specs and tickets in GitHub Issues at `sinsenti/telegram-mcp`. Keep `.scratch/` as a historical archive. Before reading or writing specs or tickets, read `docs/agents/issue-tracker.md`.
 
 ### Triage labels
 
-Local ticket status values use the default triage labels. Before triaging or changing a ticket's status, read `docs/agents/triage-labels.md`.
+Use the five default GitHub triage labels. Before triaging or changing a ticket's status, read `docs/agents/triage-labels.md`.
 
 ### Domain docs
 

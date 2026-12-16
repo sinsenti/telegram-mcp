@@ -1,8 +1,8 @@
 # Triage labels
 
-Use these values in the `Status:` line of local tickets when triaging work.
+Apply these labels to GitHub issues in `sinsenti/telegram-mcp`. When triage changes, remove the previous triage label and preserve unrelated labels.
 
-| Role | Status value | Meaning |
+| Role | GitHub label | Meaning |
 | --- | --- | --- |
 | needs-triage | needs-triage | Needs maintainer evaluation |
 | needs-info | needs-info | Waiting for information |
@@ -10,4 +10,4 @@ Use these values in the `Status:` line of local tickets when triaging work.
 | ready-for-human | ready-for-human | Requires human implementation |
 | wontfix | wontfix | Will not be actioned |
 
-Wayfinding tickets use their separate `claimed` and `resolved` lifecycle as described in `issue-tracker.md`.
+For wayfinding, use assignment to claim work and close the issue to resolve it. See [issue tracker](issue-tracker.md).

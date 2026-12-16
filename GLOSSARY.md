@@ -27,6 +27,12 @@ The work returned for a Telegram task, such as a written reply or a generated fi
 **Task context**:
 The Telegram messages and attachments selected as input for a task.
 
+**Operational command**:
+A hashtag instruction that controls the integration, such as `#status` or `#queue`. These commands and their replies stay outside the **task context**.
+
+**Codex Control group**:
+The private, owner-only group in the **Codex folder** for cross-project commands and system notifications. It has no associated **Codex project**.
+
 **Telegram topic**:
 A named discussion inside a Telegram group, with its own messages, replies, and attachments.
 _Avoid_: Subject, category
