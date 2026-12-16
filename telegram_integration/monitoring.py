@@ -21,9 +21,43 @@ class Monitoring:
             CREATE TABLE IF NOT EXISTS trigger_requests (sequence INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER, group_id INTEGER, message_id INTEGER, data TEXT, status TEXT, UNIQUE(account_id,group_id,message_id));
             CREATE TABLE IF NOT EXISTS discovery_progress (group_id INTEGER PRIMARY KEY, message_id INTEGER);
             CREATE TABLE IF NOT EXISTS held_events (group_id INTEGER, message_id INTEGER, data TEXT, reason TEXT, PRIMARY KEY(group_id,message_id));
+            CREATE TABLE IF NOT EXISTS control_messages (group_id INTEGER, message_id INTEGER, PRIMARY KEY(group_id,message_id));
             CREATE TABLE IF NOT EXISTS generated_messages (group_id INTEGER, message_id INTEGER, PRIMARY KEY(group_id,message_id));
             CREATE TABLE IF NOT EXISTS generated_sends (id TEXT PRIMARY KEY, group_id INTEGER, status TEXT);
         ''')
+
+    def remember_control(self, group, message, *, commit=True):
+        with self.app.db if commit else nullcontext():
+            self.app.db.execute('INSERT OR IGNORE INTO control_messages VALUES (?,?)', (group, message))
+
+    def is_control(self, group, message):
+        return self.app.db.execute('SELECT 1 FROM control_messages WHERE group_id=? AND message_id=?',
+                                   (group, message)).fetchone() is not None
+
+    def generated(self, group, message):
+        return self.app.db.execute('SELECT 1 FROM generated_messages WHERE group_id=? AND message_id=?',
+                                   (group, message)).fetchone() is not None
+
+    def task_messages(self, messages):
+        """Keep results even when they quote commands. Remember newly seen controls across edits."""
+        selected = []
+        with self.app.db:
+            for item in messages:
+                group, message = item.group_id, item.message_id
+                if self.generated(group, message):
+                    if self.app.outgoing.is_result(group, message):
+                        selected.append(item)
+                    continue
+                if self.is_control(group, message):
+                    continue
+                selection = (item.reply_to_id and item.text.strip().isdecimal()
+                             and self.generated(group, item.reply_to_id)
+                             and not self.app.outgoing.is_result(group, item.reply_to_id))
+                if commands.command_name(item.text) or selection:
+                    self.remember_control(group, message, commit=False)
+                    continue
+                selected.append(item)
+        return tuple(selected)
 
     def requires_recovery(self):
         """Unfinished external Codex work blocks every new execution owner."""
@@ -155,12 +189,16 @@ class Monitoring:
             elif c.get('edited'): reason='Edited history cannot prove the original request marker'
             elif c.get('sender_id')!=int(account[0]) or c.get('account_id')!=int(account[0]): reason='Request is not authored by the connected user'
             elif message<=activation[0]: reason='Message predates readiness'
-            elif app.db.execute('SELECT 1 FROM generated_messages WHERE group_id=? AND message_id=?',(group,message)).fetchone(): reason='Integration-generated message'
+            elif self.generated(group, message): reason='Integration-generated message'
             elif app.db.execute("SELECT 1 FROM generated_sends WHERE group_id=? AND status!='confirmed'",(group,)).fetchone():
                 disposition=AdmissionDisposition.HELD
                 reason='Unresolved integration send; waiting for reconciliation'
             command=commands.command_name(c.get('text',''))
+            if command:
+                self.remember_control(group, message, commit=commit)
             marker=not command and bool(MARKER.search(c.get('text','')))
+            if marker and self.is_control(group, message):
+                reason = 'Previously observed operational message'
             if reason:
                 if disposition is AdmissionDisposition.HELD:
                     with app.db if commit else nullcontext():
