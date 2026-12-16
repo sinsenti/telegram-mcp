@@ -10,7 +10,7 @@ from dataclasses import asdict, replace
 from pathlib import Path
 from .reconnection import TELEGRAM_TRANSIENT
 from .authorization import TELEGRAM_ERRORS, require_sign_in, CodexAuthorizationRequired, check_telegram, check_codex, setting
-from . import interruption
+from . import interruption, commands
 from .contracts import TurnInterrupted, Blocked, ChatBusy, StartRefused, CodexAdapter, TelegramAdapter, TaskInput
 from .attachments import owned_directory, family, digest, validate_evidence, FAMILIES
 
@@ -207,7 +207,9 @@ class Application:
 
     async def handle(self, command: dict) -> dict:
         """Keep held-event admission outside execution and monitoring ownership."""
-        if command.get('action') in ('monitor_status','status'):
+        if (command.get("action") in ("monitor_status", "status")
+                or (command.get("action") == "telegram_event"
+                    and commands.command_name(command.get("text", "")) in commands.READ_ONLY)):
             return await self._command(command)
         try:
             return await self._command(command)

@@ -65,9 +65,8 @@ class Outgoing:
             original_sha256=(document_sha256 or digest(stored[1])) if kind=='document' else None
             operation=dict(kind=kind,group_id=group,args=stored,random_id=secrets.randbits(63),replayable=replayable,account_id=await app.telegram.self_id() if hasattr(app.telegram,'self_id') else None)
             if kind=='document': operation['sha256']=original_sha256
-            with app.db:
-                app.db.execute('INSERT INTO outgoing_operations VALUES (?,?)',(identity,json.dumps(operation)))
-                app.db.execute('INSERT INTO generated_sends VALUES (?,?,?)',(identity,group,'pending'))
+            if identity.startswith(('command:', 'routing:', 'control:', 'interrupt:')):
+                operation['epoch'] = app.folder_access.state(group)[0]
         group=operation['group_id']; args=list(operation['args']); kind=operation['kind']
         if app.control.is_group(group) or identity.startswith('control:'):
             await app.control.require_access(group)
@@ -87,6 +86,12 @@ class Outgoing:
         send_args=list(args)
         if kind=='document':
             send_args[1]=FrozenDocument.capture(args[1],operation['sha256'])
+        if 'epoch' in operation and operation['epoch'] != app.folder_access.state(group)[0]:
+            raise Blocked('Telegram access changed before operation could be confirmed.')
+        if not row:
+            with app.db:
+                app.db.execute('INSERT INTO outgoing_operations VALUES (?,?)',(identity,json.dumps(operation)))
+                app.db.execute('INSERT INTO generated_sends VALUES (?,?,?)',(identity,group,'pending'))
         try:
             message=await method(group,*send_args,**({'random_id':operation['random_id']} if operation['replayable'] else {}))
         except BaseException:
@@ -98,12 +103,14 @@ class Outgoing:
             raise Blocked('Telegram upload changed during delivery; original payload is required')
         return str(message)
 
-    async def reconcile(self):
+    async def reconcile(self, *, controls_only=False):
         app=self.app
         outcomes=[]
         for identity,data in app.db.execute("SELECT outgoing_operations.id,data FROM outgoing_operations JOIN generated_sends USING(id) WHERE status!='confirmed'").fetchall():
             operation=json.loads(data)
             owner=identity.split(':')
+            if controls_only and owner[0] not in ('command', 'routing', 'control', 'interrupt'):
+                continue
             if len(owner)>2 and owner[0]=='request' and not app.monitoring.delivery_allowed(int(owner[1])):
                 outcomes.append({'operation_id':identity,'status':'paused','reason':'Source request is paused after folder removal'})
                 continue
