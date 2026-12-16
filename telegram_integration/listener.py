@@ -50,8 +50,8 @@ async def listen(application, client, *, sync_references=True, health=None, diag
     client.add_event_handler(mapping,events.Raw())
     client.add_event_handler(receive,events.NewMessage())
     client.add_event_handler(edited,events.MessageEdited())
-    async def catch_up():
-        outcome=await application.handle({'action':'monitor_catch_up'})
+    async def catch_up(**options):
+        outcome=await application.handle(dict(action='monitor_catch_up', **options))
         if health and outcome['status']=='caught_up':
             health.synced()
         return outcome
@@ -102,16 +102,18 @@ async def listen(application, client, *, sync_references=True, health=None, diag
         if outcome.get('transient'): raise ConnectionError()
         if outcome['status']!='monitoring':
             raise ValueError('Monitoring activation failed; inspect status before retrying')
+        control = outcome.get('control_group', {}).get('group_id')
+        if control and connection:
+            before = alerts.request_states(application)
         ready.set()
         await client.catch_up()
         if connection: connection.synchronized()
         seconds = connection.outage_seconds if connection else None
-        control = outcome.get('control_group', {}).get('group_id')
         summarize = control and seconds is not None and seconds > 120
-        discovery = await catch_up()
+        discovery = await catch_up(after_sequence=max(before, default=0)) if summarize else await catch_up()
         record('monitor_catch_up', discovery)
         if summarize:
-            before = alerts.request_states(application)
+            discovery['new_requests'] = len(alerts.request_states(application).keys() - before.keys())
         startup_pending = True
         restart('dispatch')
         restart('refresh')

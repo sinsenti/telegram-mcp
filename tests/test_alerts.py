@@ -119,3 +119,33 @@ class ListenerAlerts(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('private', text)
         status = await self.app.handle(dict(action='monitor_status'))
         self.assertTrue(all(send['status'] == 'confirmed' for send in status['generated_sends']))
+
+    async def test_replayed_live_and_history_request_count_once_in_outage_summary(self):
+        app = self.app
+
+        class Replayed(Session):
+            async def catch_up(self):
+                await app.handle(dict(action='telegram_event', kind='new_message', group_id=20,
+                                      message_id=102, account_id=77, sender_id=77, text='#codex secret'))
+
+        connection = TelegramConnection(Session)
+        connection.outage_seconds = 125
+        await listen(app, Replayed(), connection=connection)
+        notices = [text for group, text in self.sent if group == 10 and 'reconnected' in text]
+        self.assertEqual(len(notices), 1)
+        self.assertIn('Missed requests found: 1.', notices[0])
+
+    async def test_unmatched_replay_marks_only_known_history_count_incomplete(self):
+        app = self.app
+
+        class Replayed(Session):
+            async def catch_up(self):
+                for identity in (102, 103):
+                    await app.handle(dict(action='telegram_event', kind='new_message', group_id=20,
+                                          message_id=identity, account_id=77, sender_id=77, text='#codex secret'))
+
+        connection = TelegramConnection(Session)
+        connection.outage_seconds = 125
+        await listen(app, Replayed(), connection=connection)
+        notice, = [text for group, text in self.sent if group == 10 and 'reconnected' in text]
+        self.assertIn('at least 1 (incomplete)', notice)
