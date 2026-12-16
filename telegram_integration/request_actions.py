@@ -1,0 +1,97 @@
+"""Owner actions on exact requests, independent of the execution lock."""
+from datetime import datetime, timedelta, timezone
+import time
+
+from .contracts import MissingMessage
+
+
+async def cancel_candidates(app, source):
+    rows = app.db.execute("""
+        SELECT sequence, message_id FROM trigger_requests
+        WHERE group_id=? AND message_id<? AND status='pending' ORDER BY sequence
+    """, (source.group_id, source.message_id)).fetchall()
+    targets = []
+    for sequence, message in rows:
+        if source.reply_to_id not in (None, source.topic_id, message):
+            continue
+        original = await app.monitoring.read_trigger(source.group_id, message, None)
+        if original and original.topic_id == source.topic_id:
+            targets.append(dict(sequence=sequence, message_id=message, status='pending'))
+    return targets
+
+
+async def cancel(app, target):
+    with app.db:
+        changed = app.db.execute("""
+            UPDATE trigger_requests SET status='cancelled'
+            WHERE sequence=? AND status='pending'
+        """, (target['sequence'],)).rowcount
+    if changed:
+        return f"Cancelled queued request {target['message_id']}."
+    return f"Request {target['message_id']} is no longer queued. Nothing cancelled."
+
+
+def fresh(event):
+    try:
+        created = datetime.fromisoformat(event["created_at"])
+        return datetime.now(timezone.utc) - created <= timedelta(minutes=5)
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
+def claim(app, key):
+    """A repeated event must never apply a second change, even if its reply failed."""
+    with app.db:
+        return app.db.execute("INSERT OR IGNORE INTO request_commands VALUES (?)", (key,)).rowcount
+
+
+async def dispatch(app, event, command):
+    group, message = int(event['group_id']), int(event['message_id'])
+    key = f"command:{event['account_id']}:{group}:{message}"
+    if app.db.execute('SELECT 1 FROM request_commands WHERE id=?', (key,)).fetchone():
+        return {'status': 'duplicate'}
+    try:
+        source = await app._read(group, message)
+    except MissingMessage:
+        return {'status': 'ignored'}
+    if source.text != event['text']:
+        return {'status': 'ignored'}
+    prompts = app.monitoring.request_prompts
+    selection = command is None
+    if selection:
+        for scope, (prompt, expiry, targets) in prompts.items():
+            if scope[:2] == (group, source.topic_id) and source.reply_to_id == prompt:
+                break
+        else:
+            return None
+        if expiry <= time.monotonic() or event["kind"] != 'new_message' or message <= prompt or not fresh(event):
+            return {'status': 'ignored'}
+        number = source.text.strip()
+        if len(number) > 6 or not 1 <= int(number) <= len(targets):
+            return {'status': 'ignored'}
+        command = scope[2]
+        targets = [targets[int(number) - 1]]
+    else:
+        scope = group, source.topic_id, command
+        targets = await cancel_candidates(app, source)
+        if source.reply_to_id not in (None, source.topic_id):
+            targets = [t for t in targets if t['message_id'] == source.reply_to_id]
+
+    if not claim(app, key):
+        return {'status': 'duplicate'}
+    prompts.pop(scope, None)
+    if not targets:
+        text = f'No eligible request for {command} in this topic.'
+    elif not selection and (len(targets) > 1 or not fresh(event) or targets[0].get('confirm')):
+        lines = [f"Reply with a number within ten minutes to confirm {command} for that request."]
+        for i, target in enumerate(targets, 1):
+            label = target.get('label', f"Request {target['message_id']}")
+            lines.append(f"{i}. {label}")
+        prompt = await app._send_generated('text', group, message, '\n'.join(lines),
+                                           source.topic_id, operation_key=key)
+        prompts[scope] = int(prompt), time.monotonic() + 600, targets
+        return {'status': 'request_choice'}
+    else:
+        text = await cancel(app, targets[0])
+    await app._send_generated('text', group, message, text, source.topic_id, operation_key=key)
+    return {'status': 'answered'}

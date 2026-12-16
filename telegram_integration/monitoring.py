@@ -3,7 +3,7 @@ from contextlib import nullcontext
 from enum import StrEnum
 import json
 import re
-from . import commands
+from . import commands, request_actions
 from .contracts import Blocked, MissingMessage
 
 MARKER = re.compile(r'(?<!\w)#codex(?!\w)', re.IGNORECASE)
@@ -17,8 +17,10 @@ class Monitoring:
     def __init__(self, app):
         self.app=app
         self.recovery_due=False
+        self.request_prompts = {}
         app.db.executescript('''
             CREATE TABLE IF NOT EXISTS monitoring_groups (group_id INTEGER PRIMARY KEY, cutoff INTEGER, status TEXT);
+            CREATE TABLE IF NOT EXISTS request_commands (id TEXT PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS trigger_requests (sequence INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER, group_id INTEGER, message_id INTEGER, data TEXT, status TEXT, UNIQUE(account_id,group_id,message_id));
             CREATE TABLE IF NOT EXISTS discovery_progress (group_id INTEGER PRIMARY KEY, message_id INTEGER);
             CREATE TABLE IF NOT EXISTS held_events (group_id INTEGER, message_id INTEGER, data TEXT, reason TEXT, PRIMARY KEY(group_id,message_id));
@@ -99,6 +101,8 @@ class Monitoring:
                     'groups':[dict(group_id=r[0],cutoff=r[1],status=r[2]) for r in app.db.execute('SELECT * FROM monitoring_groups')],
                     'requests':[dict(sequence=r[0],group_id=r[1],message_id=r[2],status=r[3],task_id=json.loads(r[4]).get('task_id'),outcome=json.loads(r[4]).get('outcome')) for r in app.db.execute('SELECT sequence,group_id,message_id,status,data FROM trigger_requests ORDER BY sequence')]}
         if c['action'] in ('monitor_enable','monitor_refresh','folder_changed'):
+            if c['action'] == 'monitor_enable':
+                self.request_prompts.clear()
             folder=app.db.execute("SELECT value FROM settings WHERE key='folder'").fetchone()
             if not folder: raise Blocked('Select a folder before enabling monitoring')
             account=await app.telegram.self_id()
@@ -182,7 +186,7 @@ class Monitoring:
             # Discovery progress and admission are one commit, including harmless context messages.
             with app.db if commit else nullcontext():
                 app.db.execute('INSERT INTO discovery_progress VALUES (?,?) ON CONFLICT(group_id) DO UPDATE SET message_id=MAX(message_id,excluded.message_id)',(group,message))
-                if command in commands.READ_ONLY and not commit:
+                if command in commands.READ_ONLY | commands.REQUEST_ACTIONS and not commit:
                     # Catch-up commits observations and cursors together. Drain
                     # after that transaction so a rejected batch never sends.
                     app.db.execute('INSERT OR IGNORE INTO held_events VALUES (?,?,?,?)',
@@ -195,6 +199,12 @@ class Monitoring:
                 return await commands.dispatch(app,c)
             if app.control.is_group(group):
                 return {'status':'ignored','reason':'Codex Control is reserved for operations'}
+            if command in commands.REQUEST_ACTIONS:
+                return await request_actions.dispatch(app, c, command)
+            if not replay and self.request_prompts and c.get("text", "").strip().isdecimal():
+                result = await request_actions.dispatch(app, c, None)
+                if result is not None:
+                    return result
             if not replay and (command=='#link' or c.get('text','').strip().isdigit()):
                 if app.lock.locked():
                     return {'status':'held','reason':'Execution is active; resend the chat command after it finishes'}
