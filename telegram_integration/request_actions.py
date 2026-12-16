@@ -4,6 +4,7 @@ import time
 
 from . import interruption
 from .contracts import MissingMessage
+from .retry import retry, retry_candidates
 
 
 async def cancel_candidates(app, source):
@@ -31,12 +32,7 @@ async def cancel_candidates(app, source):
 async def cancel(app, target):
     if 'active' in target:
         return await interruption.request(app, target['active'])
-    with app.db:
-        changed = app.db.execute("""
-            UPDATE trigger_requests SET status='cancelled'
-            WHERE sequence=? AND status='pending'
-        """, (target['sequence'],)).rowcount
-    if changed:
+    if app.monitoring.cancel_pending(target['sequence']):
         return f"Cancelled queued request {target['message_id']}."
     return f"Request {target['message_id']} is no longer queued. Nothing cancelled."
 
@@ -84,7 +80,8 @@ async def dispatch(app, event, command):
         targets = [targets[int(number) - 1]]
     else:
         scope = group, source.topic_id, command
-        targets = await cancel_candidates(app, source)
+        candidates = retry_candidates if command == '#retry' else cancel_candidates
+        targets = await candidates(app, source)
         if source.reply_to_id not in (None, source.topic_id):
             targets = [t for t in targets if t['message_id'] == source.reply_to_id]
 
@@ -103,6 +100,7 @@ async def dispatch(app, event, command):
         prompts[scope] = int(prompt), time.monotonic() + 600, targets
         return {'status': 'request_choice'}
     else:
-        text = await cancel(app, targets[0])
+        apply = retry if command == '#retry' else cancel
+        text = await apply(app, targets[0])
     await app._send_generated('text', group, message, text, source.topic_id, operation_key=key)
     return {'status': 'answered'}

@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 from .attachments import digest, owned_directory
 from . import interruption
-from .contracts import TurnInterrupted, Blocked, RunResult, InputEvidence, TaskInput, ResultArtifact
+from .contracts import TurnInterrupted, Blocked, ChatBusy, RunResult, InputEvidence, TaskInput, ResultArtifact
 
 class Recovery:
     def __init__(self, app):
@@ -159,6 +159,8 @@ class Recovery:
                 raise Blocked(task.get('reason') or 'Task has no automatically recoverable progress')
         except TurnInterrupted as exc:
             await interruption.stopped(app, task, exc.turn_id)
+        except ChatBusy:
+            return task
         except Exception as exc:
             task.update(status='blocked',reason=str(exc)); app._save(task)
         return task
@@ -172,7 +174,11 @@ class Recovery:
         tasks.sort(key=lambda task: task.get('phase') not in ('creating_chat','executing'))
         for task in tasks:
             if task.get('phase') is None or task.get('status')=='linked': continue
-            outcome=await self.one(task)
+            if task.get('phase') == 'waiting_for_chat':
+                # Dispatch must recheck the original trigger before resuming.
+                outcome = task
+            else:
+                outcome=await self.one(task)
             app.monitoring.record_recovery_outcome(outcome)
             outcomes.append(outcome)
         return {'status':'blocked' if any(t['status'] in ('blocked','paused') for t in outcomes) else 'recovered','tasks':outcomes}

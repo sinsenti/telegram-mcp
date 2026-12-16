@@ -9,7 +9,7 @@ import uuid
 from dataclasses import asdict, replace
 from pathlib import Path
 from . import interruption
-from .contracts import TurnInterrupted, Blocked, CodexAdapter, TelegramAdapter, TaskInput
+from .contracts import TurnInterrupted, Blocked, ChatBusy, StartRefused, CodexAdapter, TelegramAdapter, TaskInput
 from .attachments import owned_directory, family, digest, validate_evidence, FAMILIES
 
 class Application:
@@ -312,7 +312,7 @@ class Application:
         task.update(await self._maintain_reference(task))
         return task
 
-    async def _project(self, group, choice_id=None, choice=None):
+    async def _project(self, group, choice_id=None, choice=None, *, interactive=False, inspect_only=False):
         self.control.require_project_group(group)
         await self._access(group)
         metadata = await self.telegram.group_metadata(group)
@@ -322,8 +322,15 @@ class Application:
         if self.catalog is None:
             raise Blocked('A refreshable Codex project catalog is required')
         projects = await asyncio.to_thread(self.catalog.refresh)
+        await self._access(group)
         row = self.db.execute('SELECT data FROM group_projects WHERE id=?',(group,)).fetchone()
         saved = json.loads(row[0]) if row else None
+        if inspect_only:
+            if saved:
+                for project in projects:
+                    if project.id == saved['project_id'] and project.roots == (Path(saved['cwd']),):
+                        return {'status': 'assigned', 'name': project.name}
+            return {'status': 'busy'}
         if choice_id is not None:
             selection = self._selection(choice_id)
             if selection['kind'] != 'project' or selection['group_id'] != group or type(choice) is not int or not 1 <= choice <= len(selection['projects']):
@@ -332,6 +339,8 @@ class Application:
             matches = [p for p in projects if p.id == selected['project_id']]
             if len(matches) != 1 or [str(r) for r in matches[0].roots] != [selected['cwd']]:
                 raise Blocked('Project choice changed or disappeared; refresh choices')
+            if selection.get('prior') != saved:
+                raise Blocked('Group assignment changed; refresh project choices')
             saved = selected
         elif saved:
             matches = [p for p in projects if p.id == saved['project_id']]
@@ -342,8 +351,11 @@ class Application:
             if len(matches) == 1 and len(matches[0].roots) == 1:
                 saved = {'project_id':matches[0].id,'cwd':str(matches[0].roots[0])}
         if saved is None:
-            choices = [{'project_id':p.id,'name':p.name,'cwd':str(p.roots[0])} for p in projects if len(p.roots)==1]
-            identity = self._remember({'kind':'project','group_id':group,'projects':choices})
+            candidates = [p for p in projects if len(p.roots)==1]
+            if interactive:
+                candidates = [p for p in candidates if p.name == metadata.name] or candidates
+            choices = [{'project_id':p.id,'name':p.name,'cwd':str(p.roots[0])} for p in candidates]
+            identity = self._remember({'kind':'project','group_id':group,'projects':choices,'prior':json.loads(row[0]) if row else None})
             return {'status':'project_choice','group_id':group,'choice_id':identity,
                     'reason':'Choose an existing project: group name has no unique destination',
                     'choices':[dict(p,choice=i+1) for i,p in enumerate(choices)]}
@@ -352,6 +364,8 @@ class Application:
             raise Blocked('Selected project working directory is unavailable')
         with self.db:
             self.db.execute('INSERT OR REPLACE INTO group_projects VALUES (?,?)',(group,json.dumps(saved)))
+        if interactive:
+            return dict(saved, status='assigned', name=matches[0].name)
         return saved
 
     async def _chat_choices(self, project):
@@ -381,13 +395,17 @@ class Application:
     async def _link(self, c):
         group, topic = int(c['group_id']), int(c['topic_id'])
         await self._access(group)
-        project = await self._project(group)
+        project = await self._project(group, interactive=c.get('interactive', False))
         if project.get('status') == 'project_choice':
             return project
+        project.pop('status', None)
+        project.pop('name', None)
         chats = await self._chat_choices(project)
         await self._access(group)
+        binding = self.db.execute('SELECT task_id FROM topic_tasks WHERE group_id=? AND topic_id=?',(group,topic)).fetchone()
+        prior = binding[0] if binding else None
         if 'choice_id' not in c:
-            identity = self._remember({'kind':'chat','group_id':group,'topic_id':topic,
+            identity = self._remember({'kind':'chat','prior':prior,'group_id':group,'topic_id':topic,
                                        'project':project,'chats':chats})
             with self.db:
                 self.db.execute('CREATE TABLE IF NOT EXISTS topic_choices (group_id INTEGER, topic_id INTEGER, choice_id TEXT, PRIMARY KEY(group_id,topic_id))')
@@ -397,7 +415,7 @@ class Application:
         saved = self._selection(c['choice_id'])
         choice = c.get('choice')
         if (saved.get('kind') != 'chat' or saved['group_id'] != group or saved['topic_id'] != topic
-                or saved['project'] != project or type(choice) is not int or not 1 <= choice <= len(saved['chats'])):
+                or saved.get('prior') != prior or saved['project'] != project or type(choice) is not int or not 1 <= choice <= len(saved['chats'])):
             raise Blocked('Choose a valid presented chat for this project and topic')
         pending = self.db.execute('SELECT choice_id FROM topic_choices WHERE group_id=? AND topic_id=?',(group,topic)).fetchone()
         if not pending or pending[0] != c['choice_id']:
@@ -409,8 +427,7 @@ class Application:
         for other_group, other_topic, task_id in self.db.execute('SELECT group_id,topic_id,task_id FROM topic_tasks'):
             if (other_group,other_topic) != (group,topic) and self._task(task_id).get('chat_id') == selected['chat_id']:
                 raise Blocked('Selected chat already has another Telegram topic')
-        row = self.db.execute('SELECT task_id FROM topic_tasks WHERE group_id=? AND topic_id=?',(group,topic)).fetchone()
-        previous = self._task(row[0]) if row else None
+        previous = self._task(prior) if prior else None
         if previous and previous['status'] not in ('finished','linked'):
             raise Blocked('Inspect unfinished topic work before linking another chat')
         if previous and previous['chat_id'] == selected['chat_id']:
@@ -451,11 +468,9 @@ class Application:
         if text.lower() == '#link':
             self.monitoring.remember_control(message.group_id, message.message_id)
             return await self._link(normalized)
-        self.db.execute('CREATE TABLE IF NOT EXISTS topic_choices (group_id INTEGER, topic_id INTEGER, choice_id TEXT, PRIMARY KEY(group_id,topic_id))')
-        row = self.db.execute('SELECT choice_id FROM topic_choices WHERE group_id=? AND topic_id=?',(message.group_id,message.topic_id)).fetchone()
-        if not row:
-            return {'status':'ignored'}
-        return await self._link(dict(normalized,choice_id=row[0],choice=int(text)))
+        # Only monitoring can establish owner eligibility and bind a reply
+        # to a sent prompt. Manual callers select via link + choice_id.
+        return {'status':'ignored'}
 
     def _validate_topic_binding(self, task):
         if not task.get('project_id'):
@@ -576,6 +591,17 @@ class Application:
         output_directory=owned_directory(Path(task['folder'])/'artifacts'/str(task['run']))
         task['output_directory']=str(output_directory)
         self._save(task)
+        route = {}
+        if task.get('project_id'):
+            self._validate_topic_binding(task)
+            projects = await asyncio.to_thread(self.catalog.refresh)
+            roots = [p.roots for p in projects if p.id == task['project_id']]
+            if roots != [(Path(task['cwd']),)] or not Path(task['cwd']).is_dir():
+                raise Blocked('Saved project or working directory changed before start')
+            route['project_id'] = task['project_id']
+            route['allow_legacy'] = (task.get('membership') == 'unique_project_cwd'
+                and sum(str(root) == task['cwd'] for p in projects for root in p.roots) == 1)
+            await self._task_access(task)
         task.update(phase='executing',client_request_id=str(uuid.uuid4()))
         self._save(task)
         async def accepted(turn_id):
@@ -584,8 +610,20 @@ class Application:
             if hasattr(self,'folder_access'):
                 await self.folder_access.interrupt_if_revoked(task)
         prompt=text+'\n\nReturn the result as Markdown in your final answer. Identify blockers explicitly.'
-        return await self.codex.run(task['chat_id'],Path(task.get('cwd',task['folder'])),prompt,
-            inputs=inputs,client_request_id=task['client_request_id'],on_turn_accepted=accepted,output_directory=output_directory)
+        try:
+            return await self.codex.run(task['chat_id'],Path(task.get('cwd',task['folder'])),prompt,
+                inputs=inputs,client_request_id=task['client_request_id'],on_turn_accepted=accepted,output_directory=output_directory,**route)
+        except StartRefused as exc:
+            # Only a pre-submission refusal can release the durable start intent.
+            if task.get('turn_id'):
+                raise Blocked('Accepted Codex turn needs reconciliation') from exc
+            task.pop('client_request_id')
+            if isinstance(exc, ChatBusy):
+                task.update(status='busy', phase='waiting_for_chat', reason=str(exc))
+            else:
+                task.update(status='blocked', phase='start_refused', reason=str(exc))
+            self._save(task)
+            raise
 
     async def _handle(self, c):
         action = c['action']
@@ -598,7 +636,7 @@ class Application:
                 self.db.execute("INSERT OR REPLACE INTO settings VALUES ('folder', ?)", (str(folder),))
             return {'status':'configured', 'folder_id':folder}
         if action == 'project':
-            return await self._project(int(c['group_id']),c.get('choice_id'),c.get('choice'))
+            return await self._project(int(c['group_id']),c.get('choice_id'),c.get('choice'),interactive=c.get('interactive',False))
         if action == 'link':
             return await self._link(c)
         if action == 'chat_command':
@@ -703,6 +741,13 @@ class Application:
                           and not task.get('report_blocker')
                           and task.get('placement',{}).get('status') != 'unresolved')
             paused_continuation=(task['status']=='paused' and task.get('chat_id') and task.get('phase') in ('terminal_result','terminal_interrupted','terminal_failed','reporting','complete'))
+            if task.get('phase') in ('waiting_for_chat', 'start_refused'):
+                # Withdrawal (including cancellation outside dispatch) releases
+                # only this run. Preserve its files and continue with a new run.
+                can_continue = not self.db.execute(
+                    "SELECT 1 FROM trigger_requests WHERE group_id=? AND message_id=? "
+                    "AND status IN ('pending','running','uncertain')",
+                    (task['group_id'], task['message_id'])).fetchone()
             if task['status'] not in ('finished','linked','cancelled') and not can_continue and not paused_continuation:
                 raise Blocked('Task is not finished; inspect its state before continuing or retrying')
             # Follow-ups may choose a new source only inside the same group.
@@ -726,6 +771,9 @@ class Application:
             placement = await self._placement(task)
             if placement['status'] == 'unresolved':
                 raise Blocked('Existing chat no longer belongs to the assigned project: '+placement['reason'])
+            observed = placement['observations'][-1]
+            if (observed.get('status') or {}).get('type') == 'active':
+                return {'status': 'busy', 'reason': 'Codex chat has active work'}
         context = await self._context(task,c.get('context_upper_bound'))
         if c.get('context_upper_bound') is not None and any(m.message_id>c['context_upper_bound'] for m in context.messages):
             raise Blocked('Telegram returned context beyond the request boundary')
@@ -825,6 +873,8 @@ class Application:
             await self._finish_result(task,result,inputs)
         except TurnInterrupted as exc:
             await interruption.stopped(self, task, exc.turn_id)
+        except ChatBusy:
+            return task
         except Exception as exc:
             task.update(status='blocked', reason=str(exc))
             self._save(task)

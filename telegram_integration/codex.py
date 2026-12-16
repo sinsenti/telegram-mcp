@@ -6,7 +6,7 @@ from pathlib import Path
 from dataclasses import asdict
 from copy import deepcopy
 
-from .contracts import InterruptRejected, TurnInterrupted, Blocked, RunResult, InputEvidence, TurnObservation, ResultArtifact
+from .contracts import InterruptRejected, TurnInterrupted, Blocked, ChatBusy, StartRefused, RunResult, InputEvidence, TurnObservation, ResultArtifact
 
 
 _RESULT_SCHEMA = {
@@ -91,6 +91,8 @@ class _Connection:
             await self.send({'id':request_id,'method':method,'params':params})
             message = await asyncio.wait_for(future,self.timeout)
             if 'error' in message:
+                if method == 'turn/start':
+                    raise Blocked('Codex rejected the start. Inspect the original chat before retrying.')
                 error = InterruptRejected if method == 'turn/interrupt' else Blocked
                 raise error(f"Codex rejected {method}: {message['error'].get('message','unknown error')}")
             return message['result']
@@ -243,7 +245,7 @@ class CodexAppServer:
                 await connection.request('thread/resume', {'threadId': chat_id, 'cwd': str(cwd)})
                 yield connection
 
-    async def run(self, chat_id: str, cwd: Path, prompt: str, inputs=(), *, client_request_id=None, on_turn_accepted=None, output_directory: Path | None = None) -> RunResult:
+    async def run(self, chat_id: str, cwd: Path, prompt: str, inputs=(), *, project_id=None, allow_legacy=False, client_request_id=None, on_turn_accepted=None, output_directory: Path | None = None) -> RunResult:
         # An unstarted chat has no persisted turn history yet. Only this retained
         # creation connection proves that we have never sent its first turn.
         newly_created = chat_id in self._pending
@@ -295,13 +297,18 @@ Mention preserved excluded inputs in the explanation and Markdown result.
                     'properties':{'input_id':{'type':'string'},'outcome':{'type':'string','enum':['interpreted','unreadable','unsupported','explicitly_unnecessary']},'evidence':{'type':'string'}},
                     'required':['input_id','outcome','evidence'],'additionalProperties':False}}
                 schema['required'].append('input_evidence')
-            metadata = await connection.request('thread/read',{'threadId':chat_id,'includeTurns':False})
-            status = metadata.get('thread',{}).get('status',{})
-            if isinstance(status,dict) and status.get('type') == 'active':
-                raise Blocked('Codex chat already has active work; fixed task input cannot be started safely.')
             turns = [] if newly_created else await self._pages(connection,'thread/turns/list', {'threadId':chat_id,'itemsView':'full','sortDirection':'desc'})
-            if any(turn.get('status') == 'inProgress' for turn in turns):
-                raise Blocked('Codex chat already has active work; fixed task input cannot be started safely.')
+            metadata = await connection.request('thread/read',{'threadId':chat_id,'includeTurns':False})
+            thread = metadata.get('thread') or {}
+            if thread.get('id') != chat_id or thread.get('cwd') != str(cwd):
+                raise StartRefused('Codex chat or working directory changed before start.')
+            if (project_id is not None and thread.get('projectId') != project_id
+                    and not (allow_legacy and thread.get('projectId') is None)):
+                raise StartRefused('Codex chat project changed before start.')
+            status = thread.get('status', {})
+            if (isinstance(status,dict) and status.get('type') == 'active'
+                    or any(turn.get('status') == 'inProgress' for turn in turns)):
+                raise ChatBusy('Codex chat has active work; no turn was submitted.')
             params = {
                 'threadId': chat_id,
                 'input': payload,
