@@ -111,3 +111,14 @@ retry. Do not repeat work just to obtain a missing observation.
 | Build and case | Request / chat / turn aliases | Turn count | Text / files / receipts / alerts | Observed state and guidance | Phone pushes | Manual action and limitations |
 | --- | --- | --- | --- | --- | --- | --- |
 | Pending live run | — | — | — | — | — | — |
+
+## Post-review verification
+
+All 402 offline tests passed at `be8dea8` after the #27 review fixes.
+The three isolated probes above reproduced the results from `42e9558`.
+During the outages, history discovery left dispatch idle, the unreadable
+trigger stayed pending and delivery stopped after one turn with no sends.
+After reconstruction and two recovery cycles, each case finished only
+request 101 with one turn, one text reply and one document. The edited
+request 102 stayed excluded in the history case. The live checklist and
+#54 remain open.
