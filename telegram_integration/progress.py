@@ -1,9 +1,11 @@
 """One optional, silent receipt per monitored request."""
 import asyncio
+from contextlib import asynccontextmanager
 import secrets
 import time
 
 from .contracts import MissingMessage
+
 
 class Progress:
     def __init__(self, app):
@@ -13,7 +15,8 @@ class Progress:
         app.db.execute("""
             CREATE TABLE IF NOT EXISTS request_progress (
                 sequence INTEGER PRIMARY KEY, started REAL, random_id INTEGER UNIQUE,
-                message_id INTEGER, stage TEXT, changed REAL, initial_text TEXT, rendered TEXT, terminal TEXT, retired INTEGER DEFAULT 0
+                message_id INTEGER, stage TEXT, changed REAL, initial_text TEXT,
+                rendered TEXT, terminal TEXT, retired INTEGER DEFAULT 0
             )
         """)
 
@@ -43,10 +46,35 @@ class Progress:
             app.db.execute("INSERT OR IGNORE INTO generated_messages VALUES (?, ?)", (row[0], int(message)))
         return True
 
+    @asynccontextmanager
+    async def during_dispatch(self):
+        """Keep elapsed time current when a turn outlasts the refresh worker's checks."""
+        if not hasattr(self.app.telegram, 'send_progress'):
+            yield
+            return
+
+        async def tick():
+            while True:
+                due = self.app.db.execute("""
+                    SELECT MIN(changed) FROM request_progress JOIN trigger_requests USING(sequence)
+                    WHERE status IN ('pending', 'running') AND NOT retired
+                """).fetchone()[0]
+                await asyncio.sleep(max(1, due + 60 - time.time()) if due else 60)
+                await self.refresh()
+
+        timer = asyncio.create_task(tick())
+        try:
+            yield
+        finally:
+            timer.cancel()
+            await asyncio.gather(timer, return_exceptions=True)
+
     async def refresh(self):
         app = self.app
         if not hasattr(app.telegram, 'send_progress'):
             return
+        # A concurrent command must not wait on a slow edit. The current owner
+        # rereads the queue so that an earlier edit cannot win over completion.
         if self.refreshing:
             self.dirty = True
             return
@@ -126,10 +154,8 @@ class Progress:
                             continue
                         message = await app.telegram.send_progress(group, source, text, topic, random_id=random_id)
                         self.acknowledge(random_id, message)
-                    elif message is not None:
-                        await app.telegram.edit_progress(group, message, text)
                     else:
-                        continue
+                        await app.telegram.edit_progress(group, message, text)
                     with app.db:
                         app.db.execute("UPDATE request_progress SET rendered=?, terminal=? WHERE sequence=?",
                                        (text, None if active else status, seq))
@@ -139,4 +165,3 @@ class Progress:
             except Exception:
                 # The result and the execution have independent delivery obligations.
                 self.retry_after[seq] = now + 60
-                continue

@@ -1,5 +1,6 @@
 import unittest
 import test_monitoring
+from test_telegram import Client, TelethonAdapter, functions
 from telegram_integration.application import Application
 from telegram_integration.contracts import Message
 
@@ -92,8 +93,6 @@ class ProgressTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.edits, [501])
         self.assertEqual((len(self.sent), len(self.results), len(self.codex.runs)), (1, 2, 1))
 
-
-
     async def test_lost_receipt_ack_does_not_block_results_or_leak_into_followup(self):
         from telegram_integration.contracts import Context
         from pathlib import Path
@@ -122,8 +121,6 @@ class ProgressTests(unittest.IsolatedAsyncioTestCase):
         await self.app.handle(dict(action='telegram_send_ack', random_id=self.sent[0][-1], message_id=501))
         self.assertTrue(any(mid == 501 and 'Finished' in text for _, mid, text in self.edits))
 
-
-
     async def test_interrupted_delivery_alerts_separately_and_recovery_finishes_same_receipt(self):
         failed = True
 
@@ -147,7 +144,6 @@ class ProgressTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((len(self.sent), len(self.results), len(self.codex.runs)), (1, 3, 1))
         self.assertIn('Finished', self.edits[-1][2])
 
-
     async def test_transient_terminal_edit_retries_on_restart_without_polling_storm(self):
         edit = self.telegram.edit_progress
 
@@ -169,7 +165,6 @@ class ProgressTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.edits.count(terminal), 2)
         self.assertEqual(len(self.sent), 1)
 
-
     async def test_revocation_disallows_stale_terminal_edit_after_readmission(self):
         edit = self.telegram.edit_progress
         groups = {10}
@@ -190,7 +185,6 @@ class ProgressTests(unittest.IsolatedAsyncioTestCase):
         groups.add(10)
         await self.restart()
         self.assertEqual(self.edits, [])
-
 
     async def test_slow_progress_cannot_overwrite_completion_or_hold_up_delivery(self):
         import asyncio
@@ -219,7 +213,6 @@ class ProgressTests(unittest.IsolatedAsyncioTestCase):
                 await refresh
         self.assertIn('Finished', self.edits[-1][2])
 
-
     async def test_busy_chat_does_not_repeat_stage_edits_on_each_check(self):
         await self.event(topic_id=2)
         await self.app.handle({'action': 'dispatch_pending'})
@@ -236,7 +229,6 @@ class ProgressTests(unittest.IsolatedAsyncioTestCase):
         await self.app.handle({'action': 'dispatch_pending'})
         self.assertEqual(len(self.edits), count)
 
-
     async def test_unconfirmed_execution_has_separate_safe_attention_reply(self):
         async def run(*args, on_turn_accepted, **kwargs):
             await on_turn_accepted('turn')
@@ -250,10 +242,65 @@ class ProgressTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('#status', self.results[0][2])
         self.assertNotIn('/private', self.results[0][2])
 
+    async def test_cancel_during_lost_connection_waits_for_terminal_observation(self):
+        import test_cancel
+        from telegram_integration.contracts import TurnObservation
+        self.sources = {}
+        self.messages = {}
+
+        async def message(group, identity):
+            return self.sources[identity]
+
+        async def run(*args, on_turn_accepted, **kwargs):
+            await on_turn_accepted('owned')
+            await self.app.handle(test_cancel.CancellationTests.event(self, 102, '#cancel'))
+            raise ConnectionError()
+
+        async def interrupt(*args):
+            raise ConnectionError()
+
+        async def observe(*args):
+            return TurnObservation('owned', 'interrupted')
+
+        self.telegram.message = message
+        self.codex.run = run
+        self.codex.interrupt_turn = interrupt
+        self.codex.observe_turn = observe
+        await self.app.handle(test_cancel.CancellationTests.event(self, 101, '#codex task'))
+        await self.app.handle({'action': 'dispatch_pending'})
+        self.assertIn('Interruption uncertain', self.edits[-1][2])
+        await self.restart()
+        await self.app.handle({'action': 'recover'})
+        self.assertIn('Cancelled', self.edits[-1][2])
+        self.assertEqual(len(self.sent), 1)
+
+    async def test_long_turn_ticks_without_waiting_for_other_commands(self):
+        import asyncio
+        from unittest.mock import patch
+        from telegram_integration.contracts import RunResult
+        loop = asyncio.get_running_loop()
+        start = loop.time()
+        clock = [start]
+
+        async def run(*args, on_turn_accepted, **kwargs):
+            await on_turn_accepted('owned')
+            await asyncio.sleep(0)
+            clock[0] += 60
+            for _ in range(5):
+                await asyncio.sleep(0)
+            return RunResult('Done', 'Hello', 'owned')
+
+        self.codex.run = run
+        with (patch.object(loop, 'time', lambda: clock[0]),
+              patch.object(loop, 'slow_callback_duration', 61),
+              patch('time.time', lambda: clock[0])):
+            await self.event(topic_id=2)
+            await self.app.handle({'action': 'dispatch_pending'})
+        self.assertIn('Running · 1m 00s', [text for _, _, text in self.edits])
+
 
 class ProgressAdapterTests(unittest.IsolatedAsyncioTestCase):
     async def test_only_admission_uses_silent_send_and_updates_are_raw_edits(self):
-        from test_telegram import Client, TelethonAdapter, functions
         client = Client()
         adapter = TelethonAdapter(client)
         group, = await adapter.allowed_groups(7)

@@ -249,7 +249,8 @@ class Application:
                             if action in ('task','followup','chat_command','link') and self.monitoring.requires_recovery():
                                 return {'status':'blocked','reason':'A previous automatic request requires recovery before manual execution'}
                             if action == 'dispatch_pending':
-                                return await self.monitoring.dispatch()
+                                async with self.progress.during_dispatch():
+                                    return await self.monitoring.dispatch()
                             return await self._handle(command)
                         finally:
                             await self.codex.aclose()
