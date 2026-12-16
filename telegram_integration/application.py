@@ -825,7 +825,7 @@ class Application:
         (folder/f"input-{task['run']}.txt").write_text(text)
         (folder/f"context-{task['run']}.json").write_text(json.dumps([asdict(item) for item in context.messages],ensure_ascii=False))
         # These fields describe only the current run. Earlier artifacts remain on disk.
-        for key in ('cancel_request','codex_create_intent','client_request_id','turn_id','input_evidence','result_status','explanation','document',
+        for key in ('initiated_by','cancel_request','codex_create_intent','client_request_id','turn_id','input_evidence','result_status','explanation','document',
                     'report_ids','blocker_report_id','report_blocker','document_sha256','snapshot_sha256','terminal_error',
                     'output_directory','result_files','artifacts','reporting_version'):
             task.pop(key,None)

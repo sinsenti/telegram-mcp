@@ -115,6 +115,8 @@ class Monitoring:
 
     def record_recovery_outcome(self, task):
         """Reconcile only the current claimed run; retain historical outcomes."""
+        if task.get('status') == 'pending':
+            return
         self.update_matching_delivery_outcome(task)
         app=self.app
         with app.db:

@@ -8,6 +8,7 @@ from pathlib import Path
 from .attachments import digest, owned_directory
 from .authorization import check_telegram, check_codex, TELEGRAM_ERRORS, CodexAuthorizationRequired
 from . import interruption
+from .reconnection import TELEGRAM_TRANSIENT
 from .contracts import TurnInterrupted, Blocked, ChatBusy, RunResult, InputEvidence, TaskInput, ResultArtifact
 
 class Recovery:
@@ -120,6 +121,21 @@ class Recovery:
                     raise Blocked('Captured work has an external intent; reconcile it before continuing')
                 text=self.snapshot(task); inputs=self.inputs(task)
                 await self.validate_route(task)
+                monitored = app.db.execute("""
+                    SELECT 1 FROM trigger_requests WHERE group_id=? AND message_id=?
+                    AND json_extract(data, '$.task_id')=?
+                """, (task['group_id'], task['message_id'], task['task_id'])).fetchone()
+                if monitored:
+                    try:
+                        trigger = await app.monitoring.read_trigger(
+                            task['group_id'], task['message_id'], task['topic_id'])
+                    except TELEGRAM_TRANSIENT:
+                        app.monitoring.recovery_due = True
+                        return dict(task, status='pending', reason='Waiting to verify the original request.')
+                    if trigger is None:
+                        task.update(status='cancelled', reason='Original request withdrawn.')
+                        app._save(task)
+                        return task
                 result=await app._start_captured(task,text,inputs)
                 await app._finish_result(task,result,inputs)
             elif phase == 'terminal_result':
