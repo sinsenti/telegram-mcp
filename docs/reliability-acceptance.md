@@ -260,3 +260,26 @@ and a loopback provider. A fresh CLI process resumed C1 with the first
 answer in the second input. A separate history read confirmed T1 and T2
 completed once each. Two provider requests, zero Telegram deliveries.
 This baseline does not verify closing or quitting Desktop.
+
+### Short host Wi-Fi outage at `a787768`
+
+The owner toggled Wi-Fi while a standalone recorder used the project's
+Telegram reconnect loop and NetworkManager watcher. The laptop stayed
+awake. The recorder polled identity every eight seconds with a nine-second
+timeout. The regular listener stayed stopped.
+
+- The radio was observed disabled for 50.80 seconds. The identity probe
+  timed out 10.37 seconds after the first disabled sample. Three reconnect
+  attempts failed before the fourth succeeded.
+- The fourth attempt started 1.65 seconds after the radio was enabled.
+  Two recovery callbacks arrived during that attempt. Neither started
+  another connection. Authentication succeeded 0.89 seconds after the
+  callbacks. The original owner, selected folder and private forum were
+  verified after 1.26 seconds, or 4.50 seconds after radio enablement.
+- The reconnect loop measured 44.93 seconds from detected disconnect to
+  verified access. Identity checks continued successfully for another
+  five minutes. No manual restart or sign-in was required.
+
+This read-only run had zero turns and zero deliveries. It did not measure
+production disconnect detection, wake from an idle backoff, queued work,
+interrupted delivery or an outage longer than two minutes.
