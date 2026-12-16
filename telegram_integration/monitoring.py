@@ -4,7 +4,7 @@ from enum import StrEnum
 import json
 import re
 from . import commands
-from .authorization import check_codex
+from .authorization import check_codex, check_telegram, TELEGRAM_ERRORS, sign_in_required, renewed, TelegramAuthorizationRequired
 from .contracts import Blocked, MissingMessage
 
 MARKER = re.compile(r'(?<!\w)#codex(?!\w)', re.IGNORECASE)
@@ -92,7 +92,7 @@ class Monitoring:
     async def handle(self, c, *, replay=False, commit=True, access_checked=False):
         app=self.app
         if c['action']=='monitor_status':
-            return {'status':'monitoring','control_group':app.control.status(),'catchup_uncertainties':[dict(group_id=g,message_id=m,reason=r) for g,m,r in app.db.execute('SELECT * FROM catchup_uncertainties ORDER BY group_id,message_id')],
+            return {'status':'monitoring','sign_in_required':sign_in_required(app.db),'control_group':app.control.status(),'catchup_uncertainties':[dict(group_id=g,message_id=m,reason=r) for g,m,r in app.db.execute('SELECT * FROM catchup_uncertainties ORDER BY group_id,message_id')],
                     'catchup_progress':[dict(group_id=g,cutoff=c,message_id=m) for g,c,m in app.db.execute('SELECT * FROM catchup_progress ORDER BY group_id')],
                     'generated_sends':[dict(operation_id=r[0],group_id=r[1],status=r[2]) for r in app.db.execute('SELECT * FROM generated_sends')],
                     'held_events':[dict(group_id=r[0],message_id=r[1],reason=r[2]) for r in app.db.execute('SELECT group_id,message_id,reason FROM held_events')],
@@ -105,9 +105,10 @@ class Monitoring:
             account=await app.telegram.self_id()
             previous=app.db.execute("SELECT value FROM settings WHERE key='monitor_account'").fetchone()
             if previous and int(previous[0])!=account:
-                raise Blocked('Monitoring state belongs to a different Telegram account; use its original session')
+                raise TelegramAuthorizationRequired('Monitoring state belongs to a different Telegram account; use its original session')
             with app.db:
                 app.db.execute("INSERT OR REPLACE INTO settings VALUES ('monitor_account',?)",(str(account),))
+            renewed(app.db, 'telegram')
             try:
                 groups=await app.telegram.allowed_groups(int(folder[0]))
             except Exception:
@@ -301,6 +302,9 @@ class Monitoring:
             from .recovery import Recovery
             self.recovery_due=False
             recovered=await Recovery(app).recover()
+            if recovered.get('service'):
+                self.recovery_due = True
+                return dict(recovered, status='pending')
             for task in recovered['tasks']:
                 if task.get('status')!='blocked': continue
                 if task.get('phase') in ('creating_chat','executing') and task.get('owner_guidance'):
@@ -312,7 +316,10 @@ class Monitoring:
         sequence,group,message,data=row
         event=json.loads(data)
         try:
+            await check_telegram(app)
             trigger=await self.read_trigger(group,message,event.get('source_topic_id',event.get('topic_id')))
+        except TELEGRAM_ERRORS:
+            raise
         except OSError:
             return {'status':'pending','reason':'Telegram read unavailable. Retrying the original request.'}
         except Exception as error:

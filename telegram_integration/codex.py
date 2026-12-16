@@ -167,6 +167,23 @@ class CodexAppServer:
                     process.kill()
                     await process.wait()
 
+    async def account_identity(self):
+        """Use only the app-server's stable user ID, never a token or email."""
+        try:
+            async with asyncio.timeout(min(self.timeout, 15)):
+                async with self._connect(Path.cwd()) as connection:
+                    result = await connection.request('account/read', {})
+        except Blocked as exc:
+            if isinstance(exc.__cause__, (FileNotFoundError, PermissionError)):
+                raise exc.__cause__
+            raise
+        if result.get('requiresOpenaiAuth') is True and result.get('account', False) is None:
+            return None
+        identity = result.get('userId')
+        if not result.get('account') or not isinstance(identity, str) or not identity:
+            raise Blocked('No stable Codex account identity available')
+        return identity
+
     async def create_chat(self, cwd: Path, project_id: str | None = None) -> str:
         # New threads have no resumable rollout until their first turn. Keep the
         # owning server alive while the caller persists the returned chat ID.

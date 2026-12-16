@@ -10,7 +10,8 @@ from .catalog import CodexProjectCatalog
 from .codex import CodexAppServer
 from .diagnostics import Diagnostics
 from .telegram import TelethonAdapter
-from .reconnection import TelegramConnection, watch_connectivity
+from .reconnection import TelegramConnection, watch_connectivity, TelegramAuthorizationRequired, TELEGRAM_HELP
+from .authorization import check_telegram
 from .health import ListenerHealth
 
 async def deliver(application, event, account_id, kind='new_message'):
@@ -65,6 +66,8 @@ async def listen(application, client, *, sync_references=True, health=None, diag
     try:
         outcome=await application.handle({'action':'monitor_enable'})
         record('monitor_enable', outcome)
+        if outcome.get('service') == 'telegram' and outcome.get('sign_in'):
+            raise TelegramAuthorizationRequired(TELEGRAM_HELP)
         if outcome.get('transient'): raise ConnectionError()
         if outcome['status']!='monitoring':
             raise ValueError('Monitoring activation failed; inspect status before retrying')
@@ -104,6 +107,7 @@ async def run(args, *, connection=None):
         async def serve(client):
             application=Application(local/'state.sqlite',local/'tasks',TelethonAdapter(client),CodexAppServer(),catalog=CodexProjectCatalog())
             try:
+                await check_telegram(application)
                 if args.folder_id is not None:
                     result=await application.handle({'action':'configure','folder_id':args.folder_id})
                     if result.get('transient'): raise ConnectionError()

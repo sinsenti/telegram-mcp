@@ -8,6 +8,7 @@ import stat
 import uuid
 from dataclasses import asdict
 from pathlib import Path
+from .authorization import TELEGRAM_ERRORS, require_sign_in
 from .contracts import Blocked, CodexAdapter, TelegramAdapter, TaskInput
 from .attachments import owned_directory, family, digest, validate_evidence, FAMILIES
 
@@ -246,6 +247,11 @@ class Application:
                             await self.codex.aclose()
                 finally:
                     fcntl.flock(ownership,fcntl.LOCK_UN)
+        except TELEGRAM_ERRORS:
+            pause = require_sign_in(self.db, 'telegram')
+            if action != 'dispatch_pending':
+                pause['status'] = 'blocked'
+            return pause
         except Exception as exc:
             if action in ('configure','monitor_enable') and isinstance(exc, (OSError, asyncio.IncompleteReadError)):
                 return {'status':'blocked','reason':'Telegram access check unavailable','transient':True}

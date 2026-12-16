@@ -140,7 +140,7 @@ class LocalHealth(unittest.IsolatedAsyncioTestCase):
 
         class Client:
             async def connect(self): pass
-            async def is_user_authorized(self): return False
+            async def get_me(self): return None
             async def disconnect(self):
                 observations.append(read_health(local))
 

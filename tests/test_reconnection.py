@@ -44,7 +44,7 @@ class Network:
                 return network.authorized
 
             async def get_me(self):
-                return SimpleNamespace(id=77)
+                return SimpleNamespace(id=getattr(network, "account", 77)) if network.authorized else None
 
             async def __call__(self, request):
                 if not isinstance(request, functions.messages.GetDialogFiltersRequest):
@@ -139,6 +139,13 @@ class ReconnectionTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(reconnection.TelegramAuthorizationRequired):
             await listener.run(self.args, connection=connection)
         self.assertEqual((net.attempts, net.owners, net.delays), (1, 0, []))
+        from pathlib import Path
+        from telegram_integration.health import read_health
+        health = read_health(Path(self.args.state_directory))
+        self.assertIn("login-qr", health["sign_in_required"]["telegram"])
+        net.authorized = True
+        await self.run_until_ready()
+        self.assertEqual(read_health(Path(self.args.state_directory))["sign_in_required"], {})
 
     async def test_transient_folder_check_requires_retry_before_sync(self):
         net = self.network
@@ -157,3 +164,14 @@ class ReconnectionTests(unittest.IsolatedAsyncioTestCase):
         connection = await self.run_until_ready(wait=suspend)
         self.assertEqual(net.synchronized, [True, True])
         self.assertEqual(connection.outage_seconds, 3601)
+
+    async def test_changed_telegram_owner_stops_with_sign_in_instructions(self):
+        from pathlib import Path
+        from telegram_integration.health import read_health
+        await self.run_until_ready()
+        self.network.account = 88
+        connection = reconnection.TelegramConnection(self.network.client, wait=self.network.wait)
+        with self.assertRaises(reconnection.TelegramAuthorizationRequired):
+            await listener.run(self.args, connection=connection)
+        self.assertIn('original', read_health(Path(self.args.state_directory))['sign_in_required']['telegram'])
+        self.assertEqual(self.network.synchronized, [True])

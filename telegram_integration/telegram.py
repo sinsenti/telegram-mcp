@@ -19,7 +19,11 @@ class TelethonAdapter:
         self.access_guard = guard
 
     async def self_id(self):
-        return (await self.client.get_me()).id
+        user = await self.client.get_me()
+        if user is None:
+            from .reconnection import TelegramAuthorizationRequired, TELEGRAM_HELP
+            raise TelegramAuthorizationRequired(TELEGRAM_HELP)
+        return user.id
 
     async def latest_message_id(self, group_id):
         peer=await self._peer(group_id)

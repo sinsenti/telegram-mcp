@@ -10,6 +10,7 @@ import sys
 from types import SimpleNamespace
 
 from . import listener
+from .reconnection import TelegramAuthorizationRequired
 
 
 def _claim(file):
@@ -100,6 +101,8 @@ async def serve(args, control):
     loop.add_signal_handler(signal.SIGTERM, shutdown)
     try:
         await task
+    except TelegramAuthorizationRequired:
+        raise SystemExit(77) from None
     except asyncio.CancelledError:
         pass
     finally:

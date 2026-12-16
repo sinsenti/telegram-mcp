@@ -31,6 +31,11 @@ class AuthorizationTests(unittest.IsolatedAsyncioTestCase):
         paused = await self.dispatch()
         self.assertEqual(paused['status'], 'pending')
         self.assertIn('codex login', paused['reason'])
+        status = await self.app.handle(dict(action='monitor_status'))
+        self.assertIn('codex login', status['sign_in_required']['codex'])
+        from telegram_integration.health import read_health
+        (self.root/'state.sqlite').symlink_to(self.root/'db')
+        self.assertEqual(read_health(self.root)['sign_in_required'], status['sign_in_required'])
         await self.app.close()
         self.app = Application(self.root/'db', self.root/'tasks', self.telegram, self.codex, catalog=self.catalog)
         self.codex.account_identity.return_value = 'someone-else'
@@ -42,4 +47,73 @@ class AuthorizationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.dispatch())['message_id'], 101)
         self.assertEqual((await self.dispatch())['message_id'], 102)
         self.assertEqual((await self.dispatch())['status'], 'idle')
+        self.assertEqual(len(self.codex.runs), 2)
+        self.assertEqual(read_health(self.root)['sign_in_required'], {})
+
+    async def test_invalid_telegram_session_then_changed_account_cannot_resume(self):
+        from telethon.errors import SessionRevokedError
+        self.telegram.self_id = AsyncMock(side_effect=SessionRevokedError(None))
+        paused = await self.dispatch()
+        self.assertIn('login-qr', paused['reason'])
+        self.telegram.self_id = AsyncMock(return_value=78)
+        self.assertIn('original', (await self.dispatch())['reason'])
+        self.assertFalse(self.codex.runs)
+        self.telegram.self_id = self.self_id
+        self.telegram.allowed_groups = AsyncMock(return_value=set())
+        await self.app.handle(dict(action='monitor_refresh'))
+        self.telegram.allowed_groups.return_value = {10}
+        current = await self.app.handle(dict(action='monitor_refresh'))
+        self.assertEqual([r['status'] for r in current['requests']], ['paused', 'paused'])
+        self.assertEqual((await self.dispatch())['status'], 'idle')
+        self.assertFalse(self.codex.runs)
+
+    async def test_codex_probe_reports_only_verified_expiration(self):
+        import sys
+        from telegram_integration.codex import CodexAppServer
+        from test_codex import SERVER
+        script = self.root/'account.py'
+        script.write_text(SERVER.replace("Path('server.pid')", "Path(__file__).with_suffix('.pid')").replace('    result={}', '''
+    result={}
+    if method=='account/read':
+        result={'requiresOpenaiAuth':True, 'account':None, 'userId':None}
+        if sys.argv[-1]=='active':
+            result.update(account={'type':'chatgpt','email':'private@example.com'},userId='original-user')
+        elif sys.argv[-1]=='offline':
+            print(json.dumps({'id':m['id'],'error':{'message':'private timeout'}}), flush=True)
+            continue
+'''))
+        for mode, expected in [('offline','unavailable'), ('expired','codex login')]:
+            self.app.codex = CodexAppServer([sys.executable, str(script), mode])
+            paused = await self.dispatch()
+            self.assertEqual(paused['status'], 'pending')
+            self.assertNotIn('private', str(paused))
+            self.assertIn(expected, paused['reason'])
+        self.app.codex = CodexAppServer([str(self.root/'missing-cli')])
+        missing = await self.dispatch()
+        self.assertIn('executable', missing['reason'])
+        self.assertNotIn('login', missing['reason'])
+        self.app.codex = CodexAppServer([sys.executable, str(script), 'active'])
+        self.assertEqual(await self.app.codex.account_identity(), 'original-user')
+
+    async def test_captured_request_waits_for_both_original_identities(self):
+        import asyncio
+        async def allowed(folder):
+            if list((self.root/'tasks').glob('*/inputs-1.json')):
+                raise asyncio.CancelledError()
+            return {10}
+        self.telegram.allowed_groups = allowed
+        with self.assertRaises(asyncio.CancelledError):
+            await self.dispatch()
+        self.telegram.allowed_groups = AsyncMock(return_value={10})
+        self.codex.account_identity.return_value = 'foreign-user'
+        self.assertEqual((await self.app.handle(dict(action='recover')))['status'], 'blocked')
+        self.assertFalse(self.codex.created)
+        self.codex.account_identity.return_value = 'original-user'
+        self.telegram.self_id = AsyncMock(return_value=78)
+        self.assertEqual((await self.app.handle(dict(action='recover')))['status'], 'blocked')
+        self.assertFalse(self.codex.created)
+        self.telegram.self_id = self.self_id
+        recovered = await self.app.handle(dict(action='recover'))
+        self.assertEqual(recovered['tasks'][0]['message_id'], 101)
+        self.assertEqual((await self.dispatch())['message_id'], 102)
         self.assertEqual(len(self.codex.runs), 2)

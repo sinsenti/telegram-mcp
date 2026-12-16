@@ -6,6 +6,7 @@ Only fully captured work with no external intent may enter the normal start path
 import json
 from pathlib import Path
 from .attachments import digest, owned_directory
+from .authorization import check_telegram, check_codex
 from .contracts import Blocked, RunResult, InputEvidence, TaskInput, ResultArtifact
 
 class Recovery:
@@ -157,8 +158,13 @@ class Recovery:
 
     async def recover(self, task_id=None):
         app=self.app
+        await check_telegram(app)
         app.monitoring.recover_unbound()
         tasks=[app._task(task_id)] if task_id else [json.loads(row[0]) for row in app.db.execute('SELECT data FROM tasks ORDER BY rowid')]
+        if any(task.get('phase') in ('captured', 'creating_chat', 'executing') for task in tasks):
+            pause = await check_codex(app)
+            if pause:
+                return dict(pause, status='blocked', tasks=[])
         outcomes=[]
         # Reconcile external intents before admitting captured work to execution.
         tasks.sort(key=lambda task: task.get('phase') not in ('creating_chat','executing'))
