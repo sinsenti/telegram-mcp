@@ -149,8 +149,11 @@ class ListenerHealth:
         self.codex = None
         self.check()
 
-    def activity(self, name):
-        self.failures.pop(name, None)
+    def activity(self, name, *, success=True):
+        if success:
+            self.failures.pop(name, None)
+        else:
+            self.failures[name] = self.failures.get(name, 0) + 1
         self.activity_at[name] = self.clock()
 
     async def watch(self):

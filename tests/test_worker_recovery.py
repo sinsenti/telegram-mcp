@@ -213,3 +213,32 @@ class WorkerRecovery(unittest.IsolatedAsyncioTestCase):
         report = await self.check()
         self.assertEqual((report['dispatch'], report['refresh']), ('active_turn', 'active'))
         self.assertTrue(refreshed.is_set())
+
+    async def test_persistent_history_failure_escalates_without_a_worker_exit(self):
+        passes = asyncio.Queue()
+        attempts = 0
+
+        async def offline(group, after, size):
+            nonlocal attempts
+            attempts += 1
+            if attempts in (2, 3):
+                raise TimeoutError('private failure')
+            return []
+
+        async def sleep(seconds):
+            if seconds != 30:
+                await asyncio.Future()
+            await passes.put(True)
+            await advance.get()
+
+        advance = asyncio.Queue()
+        self.telegram.history_page = offline
+        self.start(sleep=sleep, sync_references=False)
+        await asyncio.wait_for(passes.get(), 1)
+        for expected in [[], ['refresh'], []]:
+            advance.put_nowait(True)
+            await asyncio.wait_for(passes.get(), 1)
+            report = await self.check()
+            self.assertEqual('refresh' in report['worker_attention'], bool(expected))
+            if expected:
+                self.assertEqual(report['last_sync'], 100)

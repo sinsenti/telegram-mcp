@@ -74,11 +74,19 @@ async def listen(application, client, *, sync_references=True, health=None, diag
     async def refresh():
         while True:
             await sleep(30)
-            record('monitor_refresh', await application.handle({'action':'monitor_refresh'}))
-            record('monitor_catch_up', await catch_up())
-            if sync_references:
-                record('sync_references', await application.handle({'action':'sync_references'}))
-            if health: health.activity('refresh')
+            refreshed = await application.handle({'action': 'monitor_refresh'})
+            record('monitor_refresh', refreshed)
+            success = refreshed['status'] == 'monitoring'
+            if success:
+                caught = await catch_up()
+                record('monitor_catch_up', caught)
+                success = caught['status'] == 'caught_up'
+            if success and sync_references:
+                references = await application.handle({'action': 'sync_references'})
+                record('sync_references', references)
+                success = references['status'] == 'synchronized'
+            if health:
+                health.activity('refresh', success=success)
     tasks = {}
     def restart(name):
         if name in tasks:
