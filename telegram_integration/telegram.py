@@ -51,7 +51,7 @@ class TelethonAdapter:
             if raw.id<=after:
                 continue
             found[raw.id]=dict(kind='history_message',group_id=group_id,message_id=raw.id,
-                sender_id=raw.sender_id,text=raw.raw_text or '',
+                sender_id=raw.sender_id,text=raw.raw_text or '',topic_id=self.topic_id(raw),
                 created_at=raw.date.isoformat(),edited=bool(getattr(raw,'edit_date',None)),
                 forwarded=bool(getattr(raw,'fwd_from',None)))
         return [found[key] for key in sorted(found)]
@@ -226,13 +226,18 @@ class TelethonAdapter:
             raise Blocked('Telegram returned an unexpected download destination')
 
     @staticmethod
+    def topic_id(message):
+        if isinstance(getattr(message,'action',None),types.MessageActionTopicCreate):
+            return message.id
+        header=getattr(message,'reply_to',None)
+        if header and getattr(header,'forum_topic',False):
+            return getattr(header,'reply_to_top_id',None) or header.reply_to_msg_id
+        return None
+
+    @staticmethod
     def _normalize(message):
         header=message.reply_to
-        topic_id=None
-        if header and getattr(header,'forum_topic',False):
-            topic_id=getattr(header,'reply_to_top_id',None) or header.reply_to_msg_id
-        if isinstance(message.action,types.MessageActionTopicCreate):
-            topic_id=message.id
+        topic_id=TelethonAdapter.topic_id(message)
         # Web previews enrich the selected URL's text; even a preview containing
         # a photo/document is not a separately selected attachment. Other media
         # (including unsupported types) must still block this text-only slice.
