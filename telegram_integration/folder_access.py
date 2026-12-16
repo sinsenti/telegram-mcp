@@ -43,6 +43,8 @@ class FolderAccess:
             if enabled:
                 app.db.execute('INSERT OR REPLACE INTO folder_access VALUES (?,?,0)',(group,epoch+1))
             app.db.execute("UPDATE monitoring_groups SET status='disabled' WHERE group_id=?",(group,))
+            app.db.execute('UPDATE request_progress SET retired=1 WHERE sequence IN '
+                           '(SELECT sequence FROM trigger_requests WHERE group_id=?)', (group,))
             app.db.execute("UPDATE trigger_requests SET status='paused' WHERE group_id=? AND status IN ('pending','running','blocked','uncertain')",(group,))
             tasks=[]
             for (data,) in app.db.execute('SELECT data FROM tasks').fetchall():

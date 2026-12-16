@@ -39,6 +39,8 @@ class Application:
         self.catchup = Catchup(self)
         from .outgoing import Outgoing
         self.outgoing = Outgoing(self)
+        from .progress import Progress
+        self.progress = Progress(self)
 
     async def close(self):
         try:
@@ -207,6 +209,7 @@ class Application:
             if not self.monitor_lock.locked():
                 async with self.monitor_lock:
                     await self.monitoring.release_confirmed()
+            await self.progress.refresh()
 
     async def _command(self, command: dict) -> dict:
         """Manual commands, normalized listener events, and worker dispatch share this seam."""
@@ -279,6 +282,7 @@ class Application:
                 raise Blocked('Completed report document changed; original payload is required')
 
     async def _deliver_reports(self, task):
+        await self.progress.refresh()
         await self._task_access(task)
         files=self._report_files(task)
         expected=1+len(files)
@@ -579,6 +583,7 @@ class Application:
             self._save(task)
             if hasattr(self,'folder_access'):
                 await self.folder_access.interrupt_if_revoked(task)
+                await self.progress.refresh()
         prompt=text+'\n\nReturn the result as Markdown in your final answer. Identify blockers explicitly.'
         return await self.codex.run(task['chat_id'],Path(task.get('cwd',task['folder'])),prompt,
             inputs=inputs,client_request_id=task['client_request_id'],on_turn_accepted=accepted,output_directory=output_directory)

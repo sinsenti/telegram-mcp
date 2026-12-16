@@ -49,7 +49,7 @@ class Monitoring:
                     if self.app.outgoing.is_result(group, message):
                         selected.append(item)
                     continue
-                if self.is_control(group, message):
+                if self.is_control(group, message) or self.app.progress.possible_receipt(item):
                     continue
                 selection = (item.reply_to_id and item.text.strip().isdecimal()
                              and self.generated(group, item.reply_to_id)
@@ -228,6 +228,8 @@ class Monitoring:
                     return {'status':'held'}
                 if marker:
                     cursor=app.db.execute('INSERT OR IGNORE INTO trigger_requests(account_id,group_id,message_id,data,status) VALUES (?,?,?,?,?)',(int(account[0]),group,message,json.dumps(c),'pending'))
+                    if cursor.rowcount:
+                        app.progress.admit(cursor.lastrowid)
                     return {'status':'admitted' if cursor.rowcount else 'duplicate'}
             if command in commands.READ_ONLY:
                 return await commands.dispatch(app,c)
@@ -285,7 +287,10 @@ class Monitoring:
         app=self.app
         outcome=event['outcome']
         text='Codex request blocked: '+str(outcome.get('reason','More information is required'))[:1400]
-        if outcome.get('status')=='project_choice':
+        if outcome.get('phase') == 'reporting':
+            text = ('Codex finished, but delivery is incomplete. Check #status and reconcile '
+                    'the saved result before starting any new work.')
+        elif outcome.get('status')=='project_choice':
             choices=outcome.get('choices',[])
             text+='\n'+ '\n'.join(f"{item['choice']}. {item['name']}"[:160] for item in choices[:10])
             text+=f"\nSelect a project with the integration's project command: choice_id={outcome['choice_id']}, choice=<number>, group_id={event['group_id']}. Then post a fresh #codex request."
@@ -363,6 +368,7 @@ class Monitoring:
         with app.db:
             claimed=app.db.execute("UPDATE trigger_requests SET status='running',data=? WHERE sequence=? AND status='pending'",(json.dumps(event),sequence)).rowcount
         if not claimed: return {'status':'busy'}
+        await app.progress.refresh()
         try:
             outcome=await app._handle(dict(action='task',group_id=group,message_id=message,scope='topic',destination='project',context_upper_bound=message,request_sequence=sequence,source_topic_id=trigger.topic_id))
         except (ConnectionError, TimeoutError) as error:
@@ -385,6 +391,6 @@ class Monitoring:
                 status='uncertain'
         with app.db:
             app.db.execute("UPDATE trigger_requests SET status=CASE WHEN status='paused' THEN 'paused' ELSE ? END,data=? WHERE sequence=?",(status,json.dumps(event),sequence))
-        if status=='blocked' and not event.get('task_id'):
+        if status=='blocked' and (not event.get('task_id') or outcome.get('phase') == 'reporting'):
             await self.notify_blocker(sequence,event)
         return outcome

@@ -30,6 +30,8 @@ class Outgoing:
         """, (group, message)).fetchone() is not None
 
     def acknowledge(self, random_id, message_id):
+        if self.app.progress.acknowledge(random_id, message_id):
+            return True
         app=self.app
         for identity,data in app.db.execute('SELECT id,data FROM outgoing_operations').fetchall():
             operation=json.loads(data)
