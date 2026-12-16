@@ -169,3 +169,19 @@ Every trial ended with only T1 in history, one POST and zero deliveries.
 There was no retry or manual recovery. Inspect the owning chat before
 retrying when the writer's state is uncertain. These probes excluded
 model execution, listener queue recovery, Desktop and Telegram delivery.
+
+## Isolated CLI checks after the writer fix at `6d5e16e`
+
+With native Codex CLI 0.177.4 and a temporary loopback model stub,
+each trial recorded one accepted turn T1, one provider POST and zero
+deliveries. The owning server reported T1 as `inProgress` while a fresh
+adapter reported `unknown`. A competing start returned `ChatBusy`.
+
+- After the harness killed the owner, fresh lookups by turn ID and
+  request ID both returned `unknown`. Inspect the chat before retrying.
+- After the owner interrupted T1 by its exact ID, both fresh lookups
+  returned `interrupted` with recorded `completedAt` and `durationMs`.
+
+The writer error wording and interruption timing fields may vary by CLI
+version. Recheck both on upgrade. Desktop and Telegram acceptance remain
+open under #54.

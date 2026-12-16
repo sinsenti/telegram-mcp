@@ -30,6 +30,11 @@ for line in sys.stdin:
     elif method=='thread/turns/list':
         assert p['threadId']=='known-chat'
         if mode in ('accepted','interrupt','metadata-active','direct-completed','direct-malformed','delayed-start','missing-start','terminal-before-start'): data=[]; cursor=None
+        elif mode in ('unconfirmed','confirmed-stop'):
+            data=[{'id':'wanted-turn','status':'interrupted','items':[],'itemsView':'full',
+                   'completedAt':None,'durationMs':None}]; cursor=None
+            if mode=='confirmed-stop':
+                data[0].update(completedAt=1730000000,durationMs=993)
         elif mode=='turn-active':
             data=[{'id':'desktop-owned-turn','status':'inProgress','items':[],'itemsView':'full'}]; cursor=None
         elif mode=='repeated-cursor': data=[]; cursor='never-advances'
@@ -203,6 +208,32 @@ class RecoveryWireTests(unittest.IsolatedAsyncioTestCase):
                 absent=await adapter.find_turn('known-chat',root,'different-request')
                 self.assertEqual(absent.status,'unknown')
                 self.assertIsNone(absent.result)
+            finally: await adapter.aclose()
+
+    async def test_fresh_history_cannot_confirm_interruption(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder); adapter=self.adapter(root,'unconfirmed')
+            try:
+                exact = await adapter.observe_turn('known-chat',root,'wanted-turn')
+                correlated = await adapter.find_turn('known-chat',root,'request-uuid')
+                for observation in (exact, correlated):
+                    self.assertEqual(observation.turn_id,'wanted-turn')
+                    self.assertEqual(observation.status,'unknown')
+                    self.assertIn('inspect',observation.reason.lower())
+                requests=[json.loads(line)['method'] for line in (root/'requests.jsonl').read_text().splitlines()]
+                self.assertFalse({'thread/resume','turn/start','turn/interrupt'}.intersection(requests))
+            finally: await adapter.aclose()
+
+    async def test_fresh_history_confirms_recorded_interruption(self):
+        # CLI 0.177.4, two isolated stdio servers with one shared disposable home.
+        # Both a live owner and a killed owner showed interrupted with null timing.
+        # Exact turn/interrupt followed by turn/completed persisted both fields.
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder); adapter=self.adapter(root,'confirmed-stop')
+            try:
+                observation = await adapter.find_turn('known-chat',root,'request-uuid')
+                self.assertEqual(observation.turn_id,'wanted-turn')
+                self.assertEqual(observation.status,'interrupted')
             finally: await adapter.aclose()
 
     async def test_interrupt_uses_the_running_owner_without_competing_readers(self):

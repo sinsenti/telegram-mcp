@@ -106,6 +106,9 @@ class _Connection:
                 _check_authorization(message['error'].get('data'))
                 if message['error'].get('code') == 401:
                     raise CodexAuthorizationRequired()
+                if (method == 'thread/resume' and message['error'].get('message')
+                        == f"thread {params['threadId']} already has an active writer"):
+                    raise ChatBusy('Codex chat has an active writer. No turn was submitted.')
                 if method == 'turn/start':
                     raise Blocked('Codex rejected the start. Inspect the original chat before retrying.')
                 error = InterruptRejected if method == 'turn/interrupt' else Blocked
@@ -487,6 +490,12 @@ The integration separately sends your Markdown summary; do not list a duplicate 
         if len(found)!=1:
             return TurnObservation(turn_id,'unknown',reason='Exact Codex turn identity was not found uniquely')
         status=found[0].get('status')
+        if status == 'interrupted':
+            # A different server can synthesize interrupted for an unfinished turn.
+            completed, duration = found[0].get('completedAt'), found[0].get('durationMs')
+            if not (type(completed) is int and completed > 0 and type(duration) is int and duration >= 0):
+                return TurnObservation(turn_id, 'unknown', reason=(
+                    'Interruption unconfirmed. Inspect the original chat before retrying.'))
         if status not in ('inProgress','completed','interrupted','failed'):
             return TurnObservation(turn_id,'unknown',reason='Codex returned an unknown turn status')
         try:

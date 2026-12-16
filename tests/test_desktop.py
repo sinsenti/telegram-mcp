@@ -59,6 +59,11 @@ class DesktopQueueTests(unittest.IsolatedAsyncioTestCase):
         script = self.root/'peer.py'
         script.write_text(SERVER.replace('loaded=False', 'loaded=False\nchecked=False')
             .replace("Path('server.pid')", "Path(__file__).with_suffix('.pid')")
+            .replace("elif method=='thread/resume':", """
+    elif method=='thread/resume' and sys.argv[-1]=='writer':
+        print(json.dumps({'id':m['id'],'error':{'message':'thread chat-actual already has an active writer'}}),flush=True)
+        continue
+    elif method=='thread/resume':""")
             .replace("elif method=='thread/turns/list':", """
     elif method=='account/read':
         result={'account':{'type':'chatgpt'}, 'userId':'desktop-owner'}
@@ -66,6 +71,7 @@ class DesktopQueueTests(unittest.IsolatedAsyncioTestCase):
         active=checked and sys.argv[-1]=='competing'
         result={'thread':{'id':'chat-actual','cwd':str(Path.cwd()),'projectId':'server-help',
                           'status':{'type':'active' if active else 'idle'}}}
+        if sys.argv[-1]=='writer': result['thread']['status']={'type':'notLoaded'}
         if checked and sys.argv[-1]=='moved':
             result['thread']['projectId']='elsewhere'
     elif method=='thread/turns/list':
@@ -84,9 +90,17 @@ class DesktopQueueTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_competing_start_after_history_waits_without_recapturing(self):
         self.use_server('competing')
+        await self.assert_waits_for_chat()
+
+    async def test_writer_conflict_on_resume_waits_until_released(self):
+        self.use_server('writer')
+        await self.assert_waits_for_chat()
+
+    async def assert_waits_for_chat(self):
         first = await self.prepare()
         waiting = await self.dispatch()
         self.assertEqual(waiting['status'], 'busy', waiting)
+        self.assertNotIn('chat-actual', waiting['reason'])
         self.assertEqual(len((self.project/'starts').read_text().splitlines()), 1)
         await self.reopen()
         await self.app.handle({'action': 'recover'})
