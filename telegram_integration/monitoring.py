@@ -3,6 +3,9 @@ from contextlib import nullcontext
 from enum import StrEnum
 import json
 import re
+import uuid
+import fcntl
+from .claims import Occupied, Unresolved
 from .reconnection import TELEGRAM_TRANSIENT
 from .authorization import CodexAuthorizationRequired, check_codex, check_telegram, TELEGRAM_ERRORS, sign_in_required, renewed, TelegramAuthorizationRequired
 from .routing_commands import RoutingCommands
@@ -69,6 +72,8 @@ class Monitoring:
                 selection = (item.reply_to_id and item.text.strip().isdecimal()
                              and self.generated(group, item.reply_to_id)
                              and not self.app.outgoing.is_result(group, item.reply_to_id))
+                if MARKER.search(item.text) and not self.app.worktrees.allows_message(group,item.topic_id,message):
+                    continue
                 if commands.command_name(item.text) or selection:
                     self.remember_control(group, message, commit=False)
                     continue
@@ -76,15 +81,21 @@ class Monitoring:
         return tuple(selected)
 
     def requires_recovery(self):
-        """Unfinished external Codex work blocks every new execution owner."""
-        if self.app.db.execute("SELECT 1 FROM trigger_requests WHERE status IN ('running','uncertain') LIMIT 1").fetchone():
-            return True
-        return self.has_unfinished_execution()
-
-    def has_unfinished_execution(self):
-        """Known external intents may still own remote execution after a crash."""
-        return any(task.get('phase') in ('creating_chat','executing')
-                   for (data,) in self.app.db.execute('SELECT data FROM tasks') for task in [json.loads(data)])
+        """Only abandoned requests or external intents require a recovery pass."""
+        with self.app.db as db:
+            db.execute('BEGIN IMMEDIATE')
+            live = self.app.claims.live().values()
+            sequences = {claim['sequence'] for claim in live}
+            tasks = {claim['task'] for claim in live}
+            requests = db.execute("""
+                SELECT sequence,json_extract(data,'$.task_id') FROM trigger_requests
+                WHERE status IN ('running','uncertain')
+            """)
+            if any(seq not in sequences and task not in tasks for seq,task in requests):
+                return True
+            return any(task not in tasks for task, in db.execute("""
+                SELECT id FROM tasks WHERE json_extract(data,'$.phase') IN ('creating_chat','executing')
+            """))
 
     def bind_task(self, sequence, task):
         """Persist the claimed request's task before any external task effect."""
@@ -118,8 +129,10 @@ class Monitoring:
         """A claim without a bound task precedes every external task effect."""
         app=self.app
         with app.db:
+            app.db.execute('BEGIN IMMEDIATE')
+            active = {claim['sequence'] for claim in app.claims.live().values()}
             for sequence,data in app.db.execute("SELECT sequence,data FROM trigger_requests WHERE status='running'").fetchall():
-                if not json.loads(data).get('task_id'):
+                if sequence not in active and not json.loads(data).get('task_id'):
                     app.db.execute("UPDATE trigger_requests SET status='pending' WHERE sequence=? AND status='running'",(sequence,))
 
     async def record_recovery_outcome(self, task):
@@ -135,7 +148,9 @@ class Monitoring:
                 previous=request.get('outcome',{})
                 if previous.get('run',task['run'])!=task['run']: continue
                 status=task['status'] if task.get('status') in ('finished','cancelled') else 'blocked'
-                if task.get('phase') == 'waiting_for_chat': status='pending'
+                if task.get('phase') == 'waiting_for_chat':
+                    status='pending'
+                    app.claims.remember_waiter(request,task['task_id'])
                 if task.get('phase') in ('creating_chat','executing'): status='uncertain'
                 request['outcome']=task
                 app.db.execute('UPDATE trigger_requests SET status=?,data=? WHERE sequence=?',(status,json.dumps(request),sequence))
@@ -146,7 +161,7 @@ class Monitoring:
     async def handle(self, c, *, replay=False, commit=True, access_checked=False):
         app=self.app
         if c['action']=='monitor_status':
-            return {'status':'monitoring','sign_in_required':sign_in_required(app.db),'control_group':app.control.status(),'catchup_uncertainties':[dict(group_id=g,message_id=m,reason=r) for g,m,r in app.db.execute('SELECT * FROM catchup_uncertainties ORDER BY group_id,message_id')],
+            return {'status':'monitoring','capacity':app.claims.capacity(),'sign_in_required':sign_in_required(app.db),'control_group':app.control.status(),'catchup_uncertainties':[dict(group_id=g,message_id=m,reason=r) for g,m,r in app.db.execute('SELECT * FROM catchup_uncertainties ORDER BY group_id,message_id')],
                     'catchup_progress':[dict(group_id=g,cutoff=c,message_id=m) for g,c,m in app.db.execute('SELECT * FROM catchup_progress ORDER BY group_id')],
                     'generated_sends':[dict(operation_id=r[0],group_id=r[1],status=r[2]) for r in app.db.execute('SELECT * FROM generated_sends')],
                     'held_events':[dict(group_id=r[0],message_id=r[1],reason=r[2]) for r in app.db.execute('SELECT group_id,message_id,reason FROM held_events')],
@@ -156,6 +171,7 @@ class Monitoring:
         if c['action'] in ('monitor_enable','monitor_refresh','folder_changed'):
             if c['action']=='monitor_enable':
                 self.routing.clear()
+                app.worktrees.prompts.clear()
                 self.request_prompts.clear()
             folder=app.db.execute("SELECT value FROM settings WHERE key='folder'").fetchone()
             if not folder: raise Blocked('Select a folder before enabling monitoring')
@@ -267,6 +283,8 @@ class Monitoring:
                     app.db.execute('INSERT OR IGNORE INTO held_events VALUES (?,?,?,?)',
                                    (group,message,json.dumps(c),'Awaiting command dispatch'))
                     return {'status':'held'}
+                if marker and not app.worktrees.allows_message(group,c.get('topic_id'),message):
+                    return dict(status='ignored',reason='Request predates worktree confirmation')
                 if marker:
                     cursor=app.db.execute('INSERT OR IGNORE INTO trigger_requests(account_id,group_id,message_id,data,status) VALUES (?,?,?,?,?)',(int(account[0]),group,message,json.dumps(c),'pending'))
                     if cursor.rowcount:
@@ -276,6 +294,10 @@ class Monitoring:
                 return await commands.dispatch(app,c)
             if app.control.is_group(group):
                 return {'status':'ignored','reason':'Codex Control is reserved for operations'}
+            if not replay and (command == '#worktree' or (app.worktrees.prompts and c.get('text','').strip() in ('1','2'))):
+                result = await app.worktrees.handle(c)
+                if result is not None:
+                    return result
             if command in commands.REQUEST_ACTIONS:
                 return await request_actions.dispatch(app, c, command)
             if not replay and self.request_prompts and c.get("text", "").strip().isdecimal():
@@ -321,6 +343,15 @@ class Monitoring:
 
     async def notify_blocker(self, sequence, event):
         """Persist the source-specific outcome before its journaled Telegram effect."""
+        path = self.app.execution_path
+        with path.with_suffix(f'.blocker-{sequence % 64}.lock').open('a+b') as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return
+            await self._notify(sequence, event)
+
+    async def _notify(self, sequence, event):
         app=self.app
         outcome=event['outcome']
         text = 'Codex request blocked. Check the original message and project locally before posting a fresh #codex request.'
@@ -337,8 +368,16 @@ class Monitoring:
         if outcome.get('run'):
             key += f":{outcome['run']}"
         event['blocker_notification']={'operation_key':key,'status':'pending'}
-        with app.db:
-            app.db.execute('UPDATE trigger_requests SET data=? WHERE sequence=?',(json.dumps(event),sequence))
+        def save():
+            with app.db:
+                return app.db.execute("""
+                    UPDATE trigger_requests SET data=json_set(data,'$.blocker_notification',json(?))
+                    WHERE sequence=? AND status IN ('blocked','uncertain')
+                    AND json_extract(data,'$.outcome.run') IS ?
+                    AND coalesce(json_extract(data,'$.blocker_notification.status'),'') != 'confirmed'
+                """,(json.dumps(event['blocker_notification']),sequence,outcome.get('run'))).rowcount
+        if not save():
+            return
         try:
             if not self.delivery_allowed(sequence):
                 raise Blocked('Request is paused after folder removal')
@@ -346,8 +385,7 @@ class Monitoring:
             event['blocker_notification'].update(status='confirmed',message_id=identity)
         except Exception as exc:
             event['blocker_notification'].update(status='blocked',reason=str(exc))
-        with app.db:
-            app.db.execute('UPDATE trigger_requests SET data=? WHERE sequence=?',(json.dumps(event),sequence))
+        save()
 
     async def reconcile_blockers(self):
         """Bounded recovery includes the gap before an outgoing row was created."""
@@ -402,6 +440,7 @@ class Monitoring:
     async def dispatch(self):
         app=self.app
         await self.reconcile_blockers()
+        waiting = None
         if self.recovery_due:
             from .recovery import Recovery
             self.recovery_due=False
@@ -412,15 +451,33 @@ class Monitoring:
             for task in recovered['tasks']:
                 if task.get('status')!='blocked': continue
                 if task.get('phase') in ('creating_chat','executing') and task.get('owner_guidance'):
-                    return {'status':'blocked','task_id':task['task_id'],'reason':task['owner_guidance']}
+                    waiting = {'status':'blocked','task_id':task['task_id'],'reason':task['owner_guidance']}
         from .retry import dispatch_retry
         retry = await dispatch_retry(app)
         if retry is not None:
             return retry
+        rows = app.db.execute("SELECT sequence,group_id,message_id,data FROM trigger_requests WHERE status='pending' ORDER BY sequence").fetchall()
+        for row in rows:
+            try:
+                result = await self.dispatch_one(row)
+            except Unresolved as error:
+                waiting = waiting or dict(status='blocked', reason=str(error))
+                continue
+            except Occupied as error:
+                result = dict(status='busy', reason=str(error))
+            # A request-local failure leaves this chat in order. Authorization
+            # and service-wide pauses still stop the entire dispatch pass.
+            if result.get('service') or result.get('status') not in ('busy', 'pending'):
+                return result
+            waiting = waiting or result
+        if waiting:
+            return waiting
         if self.requires_recovery():
-            return {'status':'blocked','reason':'A previous request is still running or requires recovery before queued work can start'}
-        row=app.db.execute("SELECT sequence,group_id,message_id,data FROM trigger_requests WHERE status='pending' ORDER BY sequence LIMIT 1").fetchone()
-        if not row: return {'status':'idle'}
+            return dict(status='blocked', reason='Previous task requires recovery')
+        return dict(status='idle')
+
+    async def dispatch_one(self, row):
+        app = self.app
         sequence,group,message,data=row
         event=json.loads(data)
         try:
@@ -433,17 +490,40 @@ class Monitoring:
         except Exception as error:
             event['outcome']={'status':'blocked','reason':str(error)}
             with app.db:
-                app.db.execute("UPDATE trigger_requests SET status='blocked',data=? WHERE sequence=? AND status='pending'",(json.dumps(event),sequence))
+                if not app.db.execute("UPDATE trigger_requests SET status='blocked',data=? WHERE sequence=? AND status='pending' AND data=?",(json.dumps(event),sequence,data)).rowcount:
+                    return dict(status='busy')
             await self.notify_blocker(sequence,event)
             return event['outcome']
-        if trigger is None:
+        if trigger is None or not app.worktrees.allows_message(group,trigger.topic_id,message):
             self.cancel_pending(sequence)
             return {'status':'cancelled'}
         pause = await check_codex(app)
         if pause: return pause
         event['source_topic_id']=trigger.topic_id
+        binding = app.db.execute('SELECT task_id FROM topic_tasks WHERE group_id=? AND topic_id=?',
+                                 (group,trigger.topic_id)).fetchone()
+        if binding:
+            owner = app._task(binding[0])
+        else:
+            task_id = uuid.uuid4().hex
+            owner = dict(task_id=task_id, group_id=group, topic_id=trigger.topic_id, folder=str(app.workspace/task_id))
+            try:
+                project = await app._project(group)
+                if project.get('project_id'):
+                    owner.update(await app.worktrees.route(group,trigger.topic_id,project))
+            except TELEGRAM_TRANSIENT:
+                return dict(status='pending', reason='Project lookup unavailable. Retrying the original request.')
+            except (*TELEGRAM_ERRORS, CodexAuthorizationRequired):
+                raise
+            except Exception:
+                pass  # The normal route check supplies the user-facing blocker.
+        async with app.claims.hold(owner, sequence):
+            return await self.run_claimed(sequence, group, message, event, trigger, owner, data)
+
+    async def run_claimed(self, sequence, group, message, event, trigger, owner, original):
+        app = self.app
         with app.db:
-            claimed=app.db.execute("UPDATE trigger_requests SET status='running',data=? WHERE sequence=? AND status='pending'",(json.dumps(event),sequence)).rowcount
+            claimed=app.db.execute("UPDATE trigger_requests SET status='running',data=? WHERE sequence=? AND status='pending' AND data=?",(json.dumps(event),sequence,original)).rowcount
         if not claimed: return {'status':'busy'}
         await app.progress.refresh()
         try:
@@ -460,7 +540,7 @@ class Monitoring:
                     # No external start. Recovery still owns this captured run.
                     return outcome
             else:
-                outcome=await app._handle(dict(action='task',group_id=group,message_id=message,scope='topic',destination='project',context_upper_bound=message,request_sequence=sequence,source_topic_id=trigger.topic_id))
+                outcome=await app._handle(dict(action='task',group_id=group,message_id=message,scope='topic',destination='project',context_upper_bound=message,request_sequence=sequence,source_topic_id=trigger.topic_id), owned=owner)
         except CodexAuthorizationRequired:
             raise
         except (*TELEGRAM_TRANSIENT, *TELEGRAM_ERRORS) as error:
@@ -481,6 +561,7 @@ class Monitoring:
         status=outcome["status"] if outcome.get("status") in ("finished","cancelled") else "blocked"
         if outcome.get('status') == 'busy':
             status = 'pending'
+            app.claims.remember_waiter(event,owner['task_id'])
         if event.get('task_id'):
             task=app._task(event['task_id'])
             if task.get('status')=='blocked' and task.get('phase') in ('creating_chat','executing'):

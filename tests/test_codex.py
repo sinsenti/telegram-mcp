@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 from pathlib import Path
@@ -6,7 +7,7 @@ import tempfile
 import unittest
 
 from telegram_integration.codex import CodexAppServer
-from telegram_integration.contracts import Blocked
+from telegram_integration.contracts import Blocked, ChatBusy, InterruptRejected, TurnInterrupted
 
 
 SERVER = r'''
@@ -62,6 +63,81 @@ for line in sys.stdin:
 
 
 class CodexAdapterTests(unittest.IsolatedAsyncioTestCase):
+    async def test_parallel_interruptions_require_the_exact_live_chat_and_turn(self):
+        server = SERVER.split("    if method=='turn/start':\n        text=")[0] + r"""
+    if method=='turn/start':
+        turn = {'id':'turn-actual','status':'inProgress'}
+        print(json.dumps({'method':'turn/started','params':{'threadId':'chat-actual','turn':turn}}), flush=True)
+    if method=='turn/interrupt':
+        assert p == {'threadId':'chat-actual','turnId':'turn-actual'}
+        turn = {'id':'turn-actual','status':'interrupted'}
+        print(json.dumps({'method':'turn/completed','params':{'threadId':'chat-actual','turn':turn}}), flush=True)
+"""
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)
+            script = path / 'server.py'
+            script.write_text(server.replace("'chat-actual'", 'Path.cwd().name')
+                              .replace("'turn-actual'", "Path.cwd().name + '-turn'"))
+            codex = CodexAppServer([sys.executable, str(script), 'success'], timeout=5)
+            accepted = asyncio.Queue()
+
+            async def execute(name):
+                cwd = path / name
+                cwd.mkdir()
+                async with codex.execution_scope():
+                    chat = await codex.create_chat(cwd)
+                    return await codex.run(chat, cwd, 'Work', on_turn_accepted=accepted.put)
+
+            async with asyncio.timeout(10):
+                first = asyncio.create_task(execute('first'))
+                second = asyncio.create_task(execute('second'))
+                self.assertEqual({await accepted.get(), await accepted.get()}, {'first-turn', 'second-turn'})
+                with self.assertRaises(ChatBusy):
+                    await codex.run('first', path / 'first', 'Duplicate')
+                with self.assertRaises(InterruptRejected):
+                    await codex.interrupt_turn('first', path / 'first', 'second-turn')
+                await codex.interrupt_turn('second', path / 'second', 'second-turn')
+                with self.assertRaises(TurnInterrupted):
+                    await second
+                self.assertTrue(codex.active_turn)
+                self.assertTrue(codex.turn_active_for(first))
+                self.assertFalse(codex.turn_active_for(second))
+                await codex.interrupt_turn('first', path / 'first', 'first-turn')
+                with self.assertRaises(TurnInterrupted):
+                    await first
+                self.assertFalse(codex.active_turn)
+
+    async def test_cancelled_execution_releases_only_its_unstarted_chat(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)
+            other = path / 'other'
+            other.mkdir()
+            script = path / 'server.py'
+            script.write_text(SERVER.replace("'chat-actual'", 'Path.cwd().name'))
+            codex = CodexAppServer([sys.executable, str(script), 'success'])
+            created = asyncio.Event()
+
+            async def abandoned():
+                async with codex.execution_scope():
+                    await codex.create_chat(other)
+                    created.set()
+                    await asyncio.Future()
+
+            async with codex.execution_scope():
+                chat = await codex.create_chat(path)
+                pending = asyncio.create_task(abandoned())
+                await asyncio.wait_for(created.wait(), 5)
+                pid = int((other / 'server.pid').read_text())
+                with self.assertRaises(ChatBusy):
+                    await codex.run('other', other, 'Wrong owner')
+                pending.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await pending
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(pid, 0)
+                result = await codex.run(chat, path, 'Write the answer')
+                self.assertEqual(result.explanation, 'Done.')
+
     async def test_only_completed_commentary_for_the_accepted_turn_reaches_progress(self):
         item = dict(type='agentMessage', id='item-1', phase='commentary', text='Private')
         params = dict(threadId='chat-actual', turnId='turn-actual', item=item)

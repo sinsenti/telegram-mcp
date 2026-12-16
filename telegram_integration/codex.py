@@ -3,9 +3,10 @@ import asyncio
 import hashlib
 import time
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 import json
 from pathlib import Path
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from copy import deepcopy
 
 from .approvals import supported
@@ -234,24 +235,55 @@ class _Connection:
                 return message
 
 
+@dataclass(frozen=True)
+class _ActiveTurn:
+    turn_id: str
+    connection: _Connection
+    owner: asyncio.Task
+
+    @property
+    def live(self):
+        return not self.connection.failure and self.connection.process.returncode is None
+
+
 class CodexAppServer:
     def __init__(self, command=None, timeout=600):
         self.command = command or ['codex', 'app-server', '--stdio']
         self.timeout = timeout
+        self._execution = ContextVar('codex_execution', default=None)
         self._pending = {}
+        self._running = set()
         self._active = {}
 
     @property
     def active_turn(self):
         """Only live, accepted turns owned by this adapter count as activity."""
-        return any(not connection.failure and connection.process.returncode is None
-                   for _, connection in self._active.values())
+        return any(turn.live for turn in self._active.values())
+
+    def turn_active_for(self, worker):
+        """Only credit the worker awaiting this live turn."""
+        return any(turn.owner is worker and turn.live for turn in self._active.values())
+
+    @asynccontextmanager
+    async def execution_scope(self):
+        """Retain first-turn connections only for the command creating them."""
+        owner = object()
+        token = self._execution.set(owner)
+        try:
+            yield
+        finally:
+            self._execution.reset(token)
+            await self._release_pending(owner)
+
+    async def _release_pending(self, owner):
+        chats = [chat for chat, (scope, _, _) in self._pending.items() if scope is owner]
+        pending = [self._pending.pop(chat) for chat in chats]
+        for _, context, _ in pending:
+            await context.__aexit__(None, None, None)
 
     async def aclose(self):
-        """Release owned servers, including chats not yet given their first turn."""
-        pending, self._pending = self._pending, {}
-        for context, _ in pending.values():
-            await context.__aexit__(None, None, None)
+        """Release unscoped servers. Scoped commands clean up on exit."""
+        await self._release_pending(self._execution.get())
 
     @asynccontextmanager
     async def _connect(self, cwd):
@@ -315,7 +347,9 @@ class CodexAppServer:
                 params['projectId'] = project_id
             result = await connection.request('thread/start', params)
             chat_id = result['thread']['id']
-            self._pending[chat_id] = (context, connection)
+            if chat_id in self._pending or chat_id in self._running:
+                raise Blocked('Codex returned a chat already owned by another operation.')
+            self._pending[chat_id] = (self._execution.get(), context, connection)
             return chat_id
         except BaseException:
             await context.__aexit__(None, None, None)
@@ -367,9 +401,25 @@ class CodexAppServer:
 
     @asynccontextmanager
     async def _chat_connection(self, chat_id, cwd):
-        pending = self._pending.pop(chat_id, None)
+        # Reserve before the first await. Accepted turns alone would leave
+        # resume and turn/start vulnerable to a second writer on this adapter.
+        if chat_id in self._running:
+            raise ChatBusy('Another command is running in this chat.')
+        self._running.add(chat_id)
+        try:
+            async with self._first_or_resumed(chat_id, cwd) as connection:
+                yield connection
+        finally:
+            self._running.remove(chat_id)
+
+    @asynccontextmanager
+    async def _first_or_resumed(self, chat_id, cwd):
+        pending = self._pending.get(chat_id)
         if pending is not None:
-            context, connection = pending
+            owner, context, connection = pending
+            if owner is not self._execution.get():
+                raise ChatBusy('Another command owns the first turn of this chat.')
+            del self._pending[chat_id]
             try:
                 yield connection
             finally:
@@ -457,7 +507,7 @@ Mention preserved excluded inputs in the explanation and Markdown result.
             turn_id = result['turn']['id']
             if not isinstance(turn_id,str) or not turn_id:
                 raise Blocked('Codex accepted an invalid turn identity; inspect the chat.')
-            self._active[chat_id] = (turn_id,connection)
+            self._active[chat_id] = _ActiveTurn(turn_id, connection, asyncio.current_task())
             try:
                 if on_turn_accepted is not None:
                     await on_turn_accepted(turn_id)
@@ -615,7 +665,7 @@ The integration separately sends your Markdown summary; do not list a duplicate 
     async def observe_turn(self, chat_id, cwd, turn_id):
         try:
             if chat_id in self._active:
-                return await self._observe_on(self._active[chat_id][1],chat_id,turn_id)
+                return await self._observe_on(self._active[chat_id].connection,chat_id,turn_id)
             async with self._connect(cwd) as connection:
                 return await self._observe_on(connection,chat_id,turn_id)
         except (Blocked,KeyError,TypeError) as exc:
@@ -634,8 +684,8 @@ The integration separately sends your Markdown summary; do not list a duplicate 
 
     async def interrupt_turn(self, chat_id, cwd, turn_id):
         active=self._active.get(chat_id)
-        if active is None or active[0]!=turn_id:
+        if active is None or active.turn_id != turn_id:
             raise InterruptRejected('No live owned Codex connection for this exact turn; cross-process interruption is unverified')
-        active[1].stop_reviews()
-        await active[1].wait_turn_ready(chat_id,turn_id)
-        await active[1].request('turn/interrupt',{'threadId':chat_id,'turnId':turn_id})
+        active.connection.stop_reviews()
+        await active.connection.wait_turn_ready(chat_id,turn_id)
+        await active.connection.request('turn/interrupt',{'threadId':chat_id,'turnId':turn_id})

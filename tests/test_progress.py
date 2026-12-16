@@ -83,6 +83,33 @@ class ProgressTests(unittest.IsolatedAsyncioTestCase):
                                self.codex, catalog=self.catalog, live_preview=live_preview)
         await self.app.handle({'action': 'monitor_enable'})
 
+    async def test_second_client_cannot_replace_live_turn_preview(self):
+        import asyncio
+        from telegram_integration.contracts import RunResult
+        preview, finish = asyncio.Event(), asyncio.Event()
+
+        async def run(*args, on_turn_accepted, on_commentary, **kwargs):
+            await on_turn_accepted('owned')
+            await on_commentary('owned', 'Reading the examples.')
+            preview.set()
+            await finish.wait()
+            return RunResult('Done', 'Hello', 'owned')
+
+        self.codex.run = run
+        await self.event(topic_id=2)
+        other = Application(self.root/'db', self.root/'tasks', self.telegram,
+                            self.codex, catalog=self.catalog)
+        self.addAsyncCleanup(other.close)
+        owner = asyncio.create_task(self.app.handle({'action': 'dispatch_pending'}))
+        try:
+            await asyncio.wait_for(preview.wait(), 2)
+            await other.handle({'action': 'dispatch_pending'})
+            self.assertTrue(self.edits[-1][2].endswith('Reading the examples.'), self.edits)
+        finally:
+            finish.set()
+            await owner
+        self.assertIn('Finished', self.edits[-1][2])
+
     async def test_latest_commentary_edits_one_receipt_and_stays_out_of_followup(self):
         from pathlib import Path
         from telegram_integration.contracts import Context, RunResult
@@ -520,6 +547,60 @@ class ProgressTests(unittest.IsolatedAsyncioTestCase):
                 release.set()
                 await refresh
         self.assertIn('Finished', self.edits[-1][2])
+
+    async def test_delayed_queue_edit_from_another_client_cannot_replace_completion(self):
+        import asyncio
+        from unittest.mock import patch
+        started, release = asyncio.Event(), asyncio.Event()
+        edit = self.telegram.edit_progress
+
+        async def slow(group, message, text):
+            if 'Queue position' in text:
+                started.set()
+                await release.wait()
+            await edit(group, message, text)
+
+        self.telegram.edit_progress = slow
+        other = Application(self.root/'db', self.root/'tasks', self.telegram,
+                            self.codex, catalog=self.catalog)
+        self.addAsyncCleanup(other.close)
+        with patch('time.time', return_value=1000):
+            await self.event(topic_id=2)
+        with patch('time.time', return_value=1060):
+            refresh = asyncio.create_task(other.handle({'action': 'monitor_refresh'}))
+            try:
+                await asyncio.wait_for(started.wait(), 2)
+                result = await asyncio.wait_for(self.app.handle({'action': 'dispatch_pending'}), 2)
+                self.assertEqual(result['status'], 'finished', result)
+            finally:
+                release.set()
+                await refresh
+        self.assertIn('Finished', self.edits[-1][2])
+
+    async def test_delayed_first_receipt_catches_up_to_another_clients_completion(self):
+        import asyncio
+        started, release = asyncio.Event(), asyncio.Event()
+        send = self.telegram.send_progress
+
+        async def slow(*args, random_id):
+            started.set()
+            await release.wait()
+            return await send(*args, random_id=random_id)
+
+        self.telegram.send_progress = slow
+        other = Application(self.root/'db', self.root/'tasks', self.telegram,
+                            self.codex, catalog=self.catalog)
+        self.addAsyncCleanup(other.close)
+        admission = asyncio.create_task(self.event(topic_id=2))
+        try:
+            await asyncio.wait_for(started.wait(), 2)
+            result = await asyncio.wait_for(other.handle({'action': 'dispatch_pending'}), 2)
+            self.assertEqual(result['status'], 'finished', result)
+        finally:
+            release.set()
+            await admission
+        self.assertEqual(len(self.sent), 1)
+        self.assertTrue(self.edits and 'Finished' in self.edits[-1][2], self.edits)
 
     async def test_busy_chat_does_not_repeat_stage_edits_on_each_check(self):
         await self.event(topic_id=2)

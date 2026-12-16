@@ -23,13 +23,14 @@ HELP = """#help — Show these examples.
 #project — Show or select this group’s Codex project.
 #retry — Reply to a failed request to retry its saved inputs or finish delivery.
 #cancel — Withdraw queued work or request interruption of an active turn. Reply to a request to target it.
+#worktree new voice-messages — Propose an Orca checkout in a fresh topic.
 #link — Choose an existing Codex chat for this topic."""
 
 
 def command_name(text):
     """Match the first whole token, leaving mentions and ordinary hashtags alone."""
     token = text.split(maxsplit=1)
-    if token and token[0].lower() in REVIEWS | READ_ONLY | REQUEST_ACTIONS | {'#link', '#project'}:
+    if token and token[0].lower() in REVIEWS | READ_ONLY | REQUEST_ACTIONS | {'#link', '#project', '#worktree'}:
         return token[0].lower()
     return None
 

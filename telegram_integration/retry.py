@@ -5,6 +5,8 @@ from pathlib import Path
 from .authorization import CodexAuthorizationRequired, check_codex, check_telegram
 from .contracts import Blocked, attempt_identity
 from .recovery import Recovery
+from .checkouts import VerifiedDestination
+from .claims import Occupied, Unresolved
 
 
 async def retry_candidates(app, source):
@@ -67,8 +69,9 @@ def new_attempt(task):
                 stream.write(content)
         snapshot[new] = task['snapshot_sha256'][old]
     saved = ('task_id', 'group_id', 'topic_id', 'message_id', 'scope', 'folder',
-             'chat_id', 'cwd', 'project_id', 'membership', 'access_epoch', 'inputs', 'reference_sync')
-    return dict({key: task[key] for key in saved if key in task},
+             'chat_id', 'membership', 'access_epoch', 'inputs', 'reference_sync')
+    destination = VerifiedDestination.from_record(task).as_record() if task.get('project_id') else {}
+    return dict({key: task[key] for key in saved if key in task}, **destination,
                 status='running', run=run, phase='captured', snapshot_sha256=snapshot)
 
 
@@ -86,12 +89,21 @@ async def refuse(app, sequence, task, reason):
 
 
 async def dispatch_retry(app):
-    row = app.db.execute("""
+    rows = app.db.execute("""
         SELECT sequence, data FROM trigger_requests WHERE status IN ('blocked','uncertain')
-        AND json_extract(data,'$.retry_target') IS NOT NULL ORDER BY sequence LIMIT 1
-    """).fetchone()
-    if not row:
-        return None
+        AND json_extract(data,'$.retry_target') IS NOT NULL ORDER BY sequence
+    """).fetchall()
+    for row in rows:
+        task = app._task(json.loads(row[1])['retry_target']['task_id'])
+        try:
+            async with app.claims.hold(task, row[0], resume=True):
+                if app.db.execute('SELECT 1 FROM trigger_requests WHERE sequence=? AND data=?', row).fetchone():
+                    return await run_retry(app, row)
+        except (Occupied, Unresolved):
+            continue
+
+
+async def run_retry(app, row):
     await check_telegram(app)
     pause = await check_codex(app)
     if pause:

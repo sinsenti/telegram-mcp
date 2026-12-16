@@ -1,5 +1,6 @@
 """Shared command boundary. Transports never implement task/access policy."""
 import asyncio
+from contextlib import nullcontext
 import fcntl
 import json
 import os
@@ -10,6 +11,8 @@ from dataclasses import asdict, replace
 from pathlib import Path
 from .reconnection import TELEGRAM_TRANSIENT
 from .authorization import TELEGRAM_ERRORS, require_sign_in, CodexAuthorizationRequired, check_telegram, check_codex, setting
+from .checkouts import VerifiedDestination
+from .claims import Claims, Occupied
 from . import interruption, commands
 from .contracts import TurnInterrupted, Blocked, ChatBusy, StartRefused, CodexAdapter, TelegramAdapter, TaskInput
 from .attachments import owned_directory, family, digest, validate_evidence, FAMILIES
@@ -32,7 +35,7 @@ class Application:
         self.catalog = catalog
         self.workspace = workspace.absolute()
         self.telegram, self.codex = telegram, codex
-        self.lock = asyncio.Lock()
+        self.claims = Claims(self)
         self.monitor_lock = asyncio.Lock()
         self.reference_lock = asyncio.Lock()
         from .folder_access import FolderAccess
@@ -44,6 +47,8 @@ class Application:
         self.remote_approvals = remote_approvals
         if hasattr(telegram,'set_access_guard'):
             telegram.set_access_guard(self.folder_access.check_enabled)
+        from .worktrees import Worktrees
+        self.worktrees = Worktrees(self)
         from .monitoring import Monitoring
         self.monitoring = Monitoring(self)
         from .catchup import Catchup
@@ -72,6 +77,7 @@ class Application:
             if row and 'cancel_request' in latest and latest.get('run') == task.get('run'):
                 task.setdefault('cancel_request', latest['cancel_request'])
             self.folder_access.preserve_pause(task)
+            self.claims.remember_intent(task)
             self.db.execute('INSERT OR REPLACE INTO tasks VALUES (?, ?)', (task['task_id'], json.dumps(task)))
 
     def _save_reference(self, task):
@@ -113,11 +119,15 @@ class Application:
     async def _task_access(self, task):
         self.control.require_project_group(task['group_id'])
         await self._access(task['group_id'])
-        if task.get('access_epoch',0) != self.folder_access.state(task['group_id'])[0]:
+        self._check_epoch(task['group_id'], task.get('access_epoch',0))
+
+    def _check_epoch(self, group_id, expected):
+        epoch, enabled = self.folder_access.state(group_id)
+        if not enabled or epoch != expected:
             raise Blocked('Task is paused after folder removal; a fresh request is required')
 
     async def verify_review_project(self, task):
-        await self._current_project(task)
+        await self._validate_start_route(task, await asyncio.to_thread(self.catalog.refresh))
         observed = await self.codex.observe_chat(task['chat_id'], Path(task['cwd']))
         if any(observed.get(key) != task[key] for key in ('chat_id', 'cwd', 'project_id')):
             raise Blocked('Project placement changed')
@@ -129,21 +139,14 @@ class Application:
         mapping = json.loads(row[0]) if row else {}
         keys = ('run', 'client_request_id', 'chat_id', 'turn_id', 'project_id', 'cwd', 'group_id', 'topic_id')
         if (self.folder_access.state(task['group_id']) != (task['access_epoch'], 1)
-                or any(mapping.get(k) != task[k] for k in ('project_id', 'cwd'))
+                or mapping.get('project_id') != task['project_id']
+                or mapping.get('cwd') != VerifiedDestination.from_record(task).root
+                or VerifiedDestination.from_record(current) != VerifiedDestination.from_record(task)
                 or any(current.get(k) != task[k] for k in keys)
                 or current['phase'] != 'executing' or current['status'] != 'running'
                 or current.get('cancel_request') or current.get('interruption')):
             raise Blocked('Review no longer active')
         self._validate_topic_binding(current)
-
-    async def _current_project(self, task):
-        projects = await asyncio.to_thread(self.catalog.refresh)
-        matches = [p for p in projects if p.id == task['project_id']]
-        root = Path(task['cwd'])
-        if len(matches) != 1 or matches[0].roots != (root,) or not root.is_dir():
-            raise Blocked('Saved project or working directory changed before start')
-        unique = sum(root == path for p in projects for path in p.roots) == 1
-        return matches[0], unique
 
     async def _read(self, group_id, message_id):
         await self._access(group_id)
@@ -272,44 +275,43 @@ class Application:
                 if action == 'monitor_status':
                     return await self.monitoring.handle(command)
                 async with self.monitor_lock:
-                    return await self.monitoring.handle(command)
+                    result = await self.monitoring.handle(command)
+                after = result.pop('_after_monitor', None)
+                return await after() if after else result
             if action == 'status':
                 return self._task(command['task_id'])
             if action in ('sync_reference','sync_references'):
                 async with self.reference_lock:
                     return await self._handle(command)
-            if self.lock.locked():
-                return {'status':'busy','reason':'Another execution owns the Codex adapter'}
-            # A distinct open file description per claim gives mutual exclusion
-            # across Application instances and processes. The OS releases it on
-            # process death; never unlink the shared inode while an owner runs.
+            shared = action in ('task','followup','dispatch_pending','recover')
+            report = action == 'reconcile_reports' and command.get('task_id')
             with self.execution_path.open('a+b') as ownership:
                 try:
-                    fcntl.flock(ownership,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                    mode = fcntl.LOCK_SH if shared or report else fcntl.LOCK_EX
+                    fcntl.flock(ownership, mode | fcntl.LOCK_NB)
                 except BlockingIOError:
-                    return {'status':'busy','reason':'Another execution owns this state directory'}
-                try:
-                    async with self.lock:
-                        try:
-                            if action in ('task','followup','chat_command','link') and self.monitoring.requires_recovery():
-                                return {'status':'blocked','reason':'A previous automatic request requires recovery before manual execution'}
-                            if action in ("task", "followup", "link", "chat_command", "reconcile_reports"):
-                                await check_telegram(self)
-                                if setting(self.db, "codex_owner"):
-                                    pause = await check_codex(self)
-                                    if pause:
-                                        return dict(pause, status="blocked")
-                            if action == 'recover':
-                                async with self.progress.during_dispatch():
-                                    return await self._handle(command)
-                            if action == 'dispatch_pending':
-                                async with self.progress.during_dispatch():
-                                    return await self.monitoring.dispatch()
+                    return {'status':'busy','reason':'Exclusive state operation in progress'}
+                async with getattr(self.codex, 'execution_scope', nullcontext)():
+                    if action in ('chat_command','link') and self.monitoring.requires_recovery():
+                        return {'status':'blocked','reason':'A previous automatic request requires recovery before manual execution'}
+                    if action in ("task", "followup", "link", "chat_command", "reconcile_reports"):
+                        await check_telegram(self)
+                        if setting(self.db, "codex_owner"):
+                            pause = await check_codex(self)
+                            if pause:
+                                return dict(pause, status="blocked")
+                    if report:
+                        async with self.claims.hold(self._task(report), resume=True):
                             return await self._handle(command)
-                        finally:
-                            await self.codex.aclose()
-                finally:
-                    fcntl.flock(ownership,fcntl.LOCK_UN)
+                    if action == 'recover':
+                        async with self.progress.during_dispatch():
+                            return await self._handle(command)
+                    if action == 'dispatch_pending':
+                        async with self.progress.during_dispatch():
+                            return await self.monitoring.dispatch()
+                    return await self._handle(command)
+        except Occupied as exc:
+            return dict(status='busy', reason=str(exc))
         except (CodexAuthorizationRequired, *TELEGRAM_ERRORS) as exc:
             pause = require_sign_in(self.db, 'codex' if isinstance(exc, CodexAuthorizationRequired) else 'telegram')
             if action != 'dispatch_pending':
@@ -432,11 +434,15 @@ class Application:
             return dict(saved, status='assigned', name=matches[0].name)
         return saved
 
+    async def _verify_destination(self, task, project):
+        route = await self.worktrees.route(task['group_id'], task['topic_id'], project)
+        if VerifiedDestination.from_record(route) != VerifiedDestination.from_record(task):
+            raise Blocked('Task destination differs from its group assignment')
+        return route
+
     async def _chat_choices(self, project):
         projects = await asyncio.to_thread(self.catalog.refresh)
-        matches = [p for p in projects if p.id == project['project_id']]
-        if len(matches) != 1 or [str(root) for root in matches[0].roots] != [project['cwd']]:
-            raise Blocked('Assigned project changed during chat selection; refresh')
+        VerifiedDestination.from_record(project).validate_catalog(projects)
         # A legacy unassigned chat can belong by exact cwd only when precisely
         # one catalog project owns it. Non-null canonical membership wins.
         unique_root = sum(str(root) == project['cwd'] for p in projects for root in p.roots) == 1
@@ -451,7 +457,7 @@ class Application:
             if chat.get('cwd') != project['cwd']:
                 continue
             canonical = chat.get('project_id')
-            if canonical == project['project_id'] or (canonical is None and unique_root):
+            if canonical == project['project_id'] or (canonical is None and unique_root and not project.get('checkout')):
                 result.append({'chat_id':identity,'title':chat.get('title') or identity,
                                'membership':'canonical' if canonical else 'unique_project_cwd'})
         return result
@@ -459,11 +465,14 @@ class Application:
     async def _link(self, c):
         group, topic = int(c['group_id']), int(c['topic_id'])
         await self._access(group)
+        if self.worktrees.saved(group,topic):
+            raise Blocked('This topic already has a worktree')
         project = await self._project(group, interactive=c.get('interactive', False))
         if project.get('status') == 'project_choice':
             return project
         project.pop('status', None)
         project.pop('name', None)
+        project = await self.worktrees.route(group,topic,project)
         chats = await self._chat_choices(project)
         await self._access(group)
         binding = self.db.execute('SELECT task_id FROM topic_tasks WHERE group_id=? AND topic_id=?',(group,topic)).fetchone()
@@ -636,12 +645,25 @@ class Application:
         if task.get('status') != 'paused':
             await self._deliver_reports(task)
 
+    async def _validate_start_route(self, task, projects):
+        destination = VerifiedDestination.from_record(task)
+        destination.validate_catalog(projects)
+        await self._task_access(task)
+        await self._verify_destination(task, dict(project_id=destination.project_id,cwd=destination.root))
+        return next(project for project in projects if project.id == destination.project_id)
+
     async def _start_captured(self, task, text, inputs):
         """Initiate each external operation only after its durable intent exists."""
         await self._task_access(task)
+        await self.claims.verify(task)
         if task['chat_id'] is None:
             if task.get('codex_create_intent'):
                 raise Blocked('Codex chat creation outcome is unresolved; no replacement chat is safe')
+            if task.get('checkout'):
+                projects = await asyncio.to_thread(self.catalog.refresh)
+                await self._validate_start_route(task, projects)
+                await self.claims.verify(task)
+            self._check_epoch(task['group_id'], task.get('access_epoch',0))
             task.update(phase='creating_chat',codex_create_intent=uuid.uuid4().hex)
             self._save(task)
             task['chat_id'] = (await self.codex.create_chat(Path(task['cwd']),project_id=task['project_id'])
@@ -660,12 +682,16 @@ class Application:
         route = {}
         if task.get('project_id'):
             self._validate_topic_binding(task)
-            project, unique = await self._current_project(task)
+            projects = await asyncio.to_thread(self.catalog.refresh)
+            project = await self._validate_start_route(task, projects)
             if self.remote_approvals and self.control.status().get('group_id') and hasattr(self.telegram, 'review_message'):
                 route['on_approval'] = lambda params: self.reviews.review(task.copy(), project.name, params)
             route['project_id'] = task['project_id']
-            route['allow_legacy'] = task.get('membership') == 'unique_project_cwd' and unique
+            route['allow_legacy'] = (not task.get('checkout') and task.get('membership') == 'unique_project_cwd'
+                and sum(str(root) == task['cwd'] for p in projects for root in p.roots) == 1)
             await self._task_access(task)
+        await self.claims.verify(task)
+        self._check_epoch(task['group_id'], task.get('access_epoch',0))
         task.update(phase='executing',client_request_id=str(uuid.uuid4()))
         self._save(task)
         async def accepted(turn_id):
@@ -699,9 +725,10 @@ class Application:
             self._save(task)
             raise
         finally:
+            self.progress.finish_turn(request_id, task.get("turn_id"))
             request_id = None
 
-    async def _handle(self, c):
+    async def _handle(self, c, *, owned=None):
         action = c['action']
         if action == 'configure_control':
             return await self.control.configure(c['group_id'])
@@ -803,8 +830,9 @@ class Application:
                     raise Blocked('Project routing requires a Telegram topic')
                 row = self.db.execute('SELECT task_id FROM topic_tasks WHERE group_id=? AND topic_id=?',(source['group_id'],selected.topic_id)).fetchone()
                 if row:
-                    return await self._handle(dict(c,action='followup',task_id=row[0]))
-            task_id = uuid.uuid4().hex
+                    return await self._handle(dict(c,action='followup',task_id=row[0]), owned=owned)
+                project = await self.worktrees.route(source['group_id'],selected.topic_id,project)
+            task_id = owned['task_id'] if owned else uuid.uuid4().hex
             task = {'task_id':task_id, **source,
                     'folder':str(self.workspace/task_id), 'chat_id':None, 'status':'pending', 'run':0}
             if project:
@@ -812,6 +840,8 @@ class Application:
         else:
             task = self._task(c['task_id'])
             self._validate_topic_binding(task)
+            if not owned:
+                await self.claims.check_live(task)
             can_continue=(task['status']=='blocked'
                           and task.get('phase') in ('capturing_inputs','terminal_result')
                           and not task.get('report_blocker')
@@ -833,12 +863,21 @@ class Application:
             if source['group_id'] != task['group_id']:
                 raise Blocked('Follow-up source must remain in the same group')
             task.update(source)
+        if owned:
+            if any(task.get(k) != owned.get(k) for k in ('task_id','group_id','topic_id','cwd','folder','chat_id','project_id')):
+                raise Blocked('Destination changed during dispatch')
+            return await self._execute(c, task)
+        async with self.claims.hold(task):
+            return await self._execute(c, task)
+
+    async def _execute(self, c, task):
         if task.get('project_id'):
             project = await self._project(task['group_id'])
             if project.get('status') == 'project_choice':
                 return project
-            if project.get('project_id') != task['project_id'] or project.get('cwd') != task['cwd']:
-                raise Blocked('Task destination differs from its group assignment')
+            if not self.worktrees.allows_message(task['group_id'],task['topic_id'],task['message_id']):
+                raise Blocked('Request predates the worktree confirmation')
+            project = await self._verify_destination(task,project)
         if task.get('membership'):
             chats = await self._chat_choices(project)
             if not any(chat['chat_id'] == task['chat_id'] for chat in chats):
@@ -861,9 +900,12 @@ class Application:
         text = '\n\n'.join(item.text for item in context.messages)
         if not text.strip():
             raise Blocked('Selected message has no task text')
+        epoch = self.folder_access.state(task['group_id'])[0]
+        await self.claims.verify(task)
+        self._check_epoch(task['group_id'], epoch)
         folder = Path(task['folder'])
         owned_directory(folder)
-        task['access_epoch']=self.folder_access.state(task['group_id'])[0]
+        task['access_epoch']=epoch
         task['run'] += 1
         (folder/f"input-{task['run']}.txt").write_text(text)
         (folder/f"context-{task['run']}.json").write_text(json.dumps([asdict(item) for item in context.messages],ensure_ascii=False))

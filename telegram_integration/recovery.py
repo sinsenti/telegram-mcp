@@ -8,6 +8,7 @@ from pathlib import Path
 from .attachments import digest, owned_directory
 from .authorization import check_telegram, check_codex, TELEGRAM_ERRORS, CodexAuthorizationRequired
 from . import interruption
+from .claims import Occupied, Unresolved
 from .reconnection import TELEGRAM_TRANSIENT
 from .contracts import TurnInterrupted, Blocked, ChatBusy, RunResult, InputEvidence, TaskInput, ResultArtifact
 
@@ -85,8 +86,9 @@ class Recovery:
         if not task.get('project_id'):
             return
         project=await app._project(task['group_id'])
-        if project.get('project_id')!=task['project_id'] or project.get('cwd')!=task['cwd']:
+        if project.get('project_id')!=task['project_id']:
             raise Blocked('Saved task destination differs from its current group assignment')
+        await app._verify_destination(task,project)
         if check_chat and task.get('chat_id'):
             placement=await app._placement(task)
             if placement['status']=='unresolved': raise Blocked(placement['reason'])
@@ -116,8 +118,6 @@ class Recovery:
                 # The create response was committed; only the known chat may run.
                 task['phase']=phase='captured'; app._save(task)
             if phase == 'captured':
-                if app.monitoring.has_unfinished_execution():
-                    raise Blocked('Another external execution remains unresolved; captured work is retained')
                 if (task.get('codex_create_intent') and not task.get('chat_id')) or task.get('client_request_id'):
                     raise Blocked('Captured work has an external intent; reconcile it before continuing')
                 text=self.snapshot(task); inputs=self.inputs(task)
@@ -205,11 +205,14 @@ class Recovery:
         tasks.sort(key=lambda task: task.get('phase') not in ('creating_chat','executing'))
         for task in tasks:
             if task.get('phase') is None or task.get('status')=='linked': continue
-            if task.get('phase') == 'waiting_for_chat':
-                # Dispatch must recheck the original trigger before resuming.
-                outcome = task
-            else:
-                outcome=await self.one(task)
-            await app.monitoring.record_recovery_outcome(outcome)
-            outcomes.append(outcome)
+            try:
+                async with app.claims.hold(task, resume=True):
+                    # Only dispatch can resume a Desktop waiter after trigger validation.
+                    outcome = task if task.get('phase') == 'waiting_for_chat' else await self.one(task)
+                    await app.monitoring.record_recovery_outcome(outcome)
+                    outcomes.append(outcome)
+            except (Occupied, Unresolved):
+                continue
+        if tasks and not outcomes and any(t.get('phase') for t in tasks):
+            return dict(status='busy', tasks=[])
         return {'status':'blocked' if any(t['status'] in ('blocked','paused') for t in outcomes) else 'recovered','tasks':outcomes}

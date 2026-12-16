@@ -4,7 +4,7 @@ Run `telegram-codex health` in the repository or `telegram-codex --root PATH hea
 
 - `listener` indicates lock ownership. Only a running listener with a fresh snapshot can report connected workers. A stale snapshot means the clock moved backwards or no local observation arrived for 120 seconds.
 - `connection` and `authorization` describe Telegram. `codex` distinguishes a missing CLI, an installed executable and an observed active turn. Installation alone cannot establish Codex sign-in or service availability.
-- `dispatch` and `refresh` report each loop independently. The listener checks every minute. After 120 seconds without activity it flags a stalled loop. A live accepted Codex turn counts as dispatch activity.
+- `dispatch` and `refresh` report each loop independently. The listener checks every minute. After 120 seconds without activity it flags a stalled loop. A live accepted Codex turn counts as activity only for the worker running it. The combined dispatch status reports `stalled` first, then `exited`, then `active_turn` so a healthy turn cannot hide a failed worker.
 - `checked_at` and `last_sync` are Unix timestamps. The latter records the last successful catch-up batch across restarts. A null value means no time is known.
 - `recovery_blockers` counts retained work by category. An empty object means no known blockers. Unknown means the database could not be read. Health never retries execution or delivery.
 
