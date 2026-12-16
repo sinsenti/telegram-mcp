@@ -214,6 +214,10 @@ class Monitoring:
             elif app.db.execute("SELECT 1 FROM generated_sends WHERE group_id=? AND status!='confirmed'",(group,)).fetchone():
                 disposition=AdmissionDisposition.HELD
                 reason='Unresolved integration send; waiting for reconciliation'
+                # Recover outstanding operations before classifying a possible
+                # generated echo. Only acknowledged identities release the hold.
+                if commands.command_name(c.get('text','')) == '#retry':
+                    self.recovery_due = True
             command=commands.command_name(c.get('text',''))
             if command:
                 self.remember_control(group, message, commit=commit)
@@ -367,6 +371,10 @@ class Monitoring:
                 if task.get('status')!='blocked': continue
                 if task.get('phase') in ('creating_chat','executing') and task.get('owner_guidance'):
                     return {'status':'blocked','task_id':task['task_id'],'reason':task['owner_guidance']}
+        from .retry import dispatch_retry
+        retry = await dispatch_retry(app)
+        if retry is not None:
+            return retry
         if self.requires_recovery():
             return {'status':'blocked','reason':'A previous request is still running or requires recovery before queued work can start'}
         row=app.db.execute("SELECT sequence,group_id,message_id,data FROM trigger_requests WHERE status='pending' ORDER BY sequence LIMIT 1").fetchone()

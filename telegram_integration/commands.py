@@ -6,7 +6,7 @@ from .contracts import MissingMessage
 from .health import read_health
 
 READ_ONLY = {'#help', '#status', '#queue', '#health'}
-REQUEST_ACTIONS = {'#cancel'}
+REQUEST_ACTIONS = {'#cancel', '#retry'}
 
 CONTROL_HELP = """#help — Show Codex Control commands.
 #health — Check listener and service health.
@@ -18,6 +18,7 @@ HELP = """#help — Show these examples.
 #queue — List outstanding requests in this group.
 #codex Write a greeting — Queue work in this topic.
 #project — Show or select this group’s Codex project.
+#retry — Reply to a failed request to retry its saved inputs or finish delivery.
 #cancel — Cancel a queued request here, or reply to a request with #cancel.
 #link — Choose an existing Codex chat for this topic."""
 
