@@ -103,3 +103,22 @@ class CatchupTests(unittest.IsolatedAsyncioTestCase):
             async def run_until_disconnected(self): pass
         await listen(self.app,Client())
         self.assertEqual(pages,[(10,100)])
+
+    async def test_catchup_observing_removal_pauses_queued_work_before_readdition(self):
+        groups={10}
+        async def allowed(folder): return groups.copy()
+        self.telegram.allowed_groups=allowed
+        await self.app.handle({'action':'monitor_enable'})
+        await self.event(101)
+        groups.clear()
+        self.assertEqual((await self.app.handle({'action':'monitor_catch_up'}))['status'],'caught_up')
+        await self.app.close()
+        self.app=Application(self.root/'db',self.root/'tasks',self.telegram,self.codex,catalog=self.catalog)
+        groups.add(10)
+        async def latest(group): return 300
+        self.telegram.latest_message_id=latest
+        state=await self.app.handle({'action':'monitor_refresh'})
+        self.assertEqual(state['requests'][0]['status'],'paused')
+        self.assertEqual((await self.event(150))['status'],'ignored')
+        self.assertEqual((await self.app.handle({'action':'dispatch_pending'}))['status'],'idle')
+        self.assertEqual(self.codex.runs,[])

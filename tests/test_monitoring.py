@@ -177,6 +177,21 @@ class MonitoringTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await deliver(self.app,event,77))['status'],'admitted')
         event.message.id=102; event.message.edit_date='today'
         self.assertEqual((await deliver(self.app,event,77,'edited_message'))['status'],'ignored')
+
+    async def test_listener_request_keeps_observed_topic_before_first_read(self):
+        from types import SimpleNamespace as NS
+        from telegram_integration.listener import deliver
+        from telegram_integration.contracts import Message
+        await self.app.handle({'action':'monitor_enable'})
+        event=NS(chat_id=10,message=NS(id=103,sender_id=77,raw_text='#codex greet',
+                                       reply_to=NS(forum_topic=True,reply_to_msg_id=7)))
+        self.assertEqual((await deliver(self.app,event,77))['status'],'admitted')
+        async def message(group,identity):
+            return Message(group,identity,'#codex greet',topic_id=2)
+        self.telegram.message=message
+        self.assertEqual((await self.app.handle({'action':'dispatch_pending'}))['status'],'blocked')
+        self.assertEqual(self.codex.runs,[])
+
     async def test_fresh_human_link_commands_share_project_binding_and_generated_exclusion(self):
         from telegram_integration.contracts import Message
         async def listing(project_id,cwd):
@@ -335,7 +350,7 @@ class MonitoringTests(unittest.IsolatedAsyncioTestCase):
         finally:
             finish.set(); await worker; await other.close()
 
-    async def test_deleted_trigger_cancels_but_unavailable_trigger_blocks(self):
+    async def test_deleted_trigger_cancels_but_unavailable_trigger_retries_after_restart(self):
         from telegram_integration.contracts import MissingMessage
         await self.app.handle({'action':'monitor_enable'})
         await self.event(101); await self.event(102)
@@ -344,9 +359,23 @@ class MonitoringTests(unittest.IsolatedAsyncioTestCase):
             raise ConnectionError('Telegram offline')
         self.telegram.message=unavailable
         self.assertEqual((await self.app.handle({'action':'dispatch_pending'}))['status'],'cancelled')
-        self.assertEqual((await self.app.handle({'action':'dispatch_pending'}))['status'],'blocked')
-        self.assertEqual([r['status'] for r in (await self.app.handle({'action':'monitor_status'}))['requests']],['cancelled','blocked'])
+        self.assertEqual((await self.app.handle({'action':'dispatch_pending'}))['status'],'pending')
+        requests=(await self.app.handle({'action':'monitor_status'}))['requests']
+        self.assertEqual([r['status'] for r in requests],['cancelled','pending'])
         self.assertEqual(self.codex.created,[])
+        from telegram_integration.application import Application
+        from telegram_integration.contracts import Message
+        await self.app.close()
+        self.app=Application(self.root/'db',self.root/'tasks',self.telegram,self.codex,catalog=self.catalog)
+        async def restored(group,message): return Message(group,message,'#codex greet',topic_id=2)
+        self.telegram.message=restored
+        self.assertEqual((await self.event(102))['status'],'duplicate')
+        self.assertEqual((await self.app.handle({'action':'dispatch_pending'}))['status'],'finished')
+        self.assertEqual((await self.app.handle({'action':'dispatch_pending'}))['status'],'idle')
+        completed=(await self.app.handle({'action':'monitor_status'}))['requests']
+        self.assertEqual([(r['sequence'],r['status']) for r in completed],
+                         [(requests[0]['sequence'],'cancelled'),(requests[1]['sequence'],'finished')])
+        self.assertEqual(len(self.codex.runs),1)
 
     async def test_queue_reads_current_bounded_inputs_once_then_continues_same_chat_after_restart(self):
         from telegram_integration.contracts import Message, Context, RunResult
@@ -519,3 +548,70 @@ asyncio.run(main())
         self.assertEqual(interruptions,[(result['chat_id'],'late-turn')])
         self.assertEqual(result['result_status'],'interrupted')
         self.assertNotIn('blocker_report_id',result)
+
+    async def test_lost_routing_read_rechecks_marker_before_next_request(self):
+        from telegram_integration.contracts import Message
+        await self.app.handle({'action':'monitor_enable'})
+        await self.event(101)
+        await self.event(102)
+        reads=iter(('#codex first', None, 'withdrawn'))
+        async def message(group,identity):
+            text=next(reads) if identity==101 else '#codex second'
+            if text is None:
+                raise TimeoutError()
+            return Message(group,identity,text,topic_id=2)
+        self.telegram.message=message
+        self.assertEqual((await self.app.handle({'action':'dispatch_pending'}))['status'],'pending')
+        self.assertEqual((await self.app.handle({'action':'dispatch_pending'}))['status'],'cancelled')
+        result=await self.app.handle({'action':'dispatch_pending'})
+        self.assertEqual((result['status'],result['message_id']),('finished',102))
+        self.assertEqual(len(self.codex.runs),1)
+
+    async def test_withdrawal_during_routing_cannot_start_a_turn(self):
+        from telegram_integration.contracts import Message, MissingMessage
+        await self.app.handle({'action':'monitor_enable'})
+        seen=set()
+        async def message(group,identity):
+            if identity not in seen:
+                seen.add(identity)
+                return Message(group,identity,'#codex greeting',topic_id=2)
+            if identity==101:
+                raise MissingMessage('Deleted')
+            return Message(group,identity,'withdrawn',topic_id=2)
+        self.telegram.message=message
+        for identity in (101,102):
+            with self.subTest(identity=identity):
+                await self.event(identity)
+                self.assertEqual((await self.app.handle({'action':'dispatch_pending'}))['status'],'cancelled')
+        self.assertEqual(self.codex.runs,[])
+
+    async def test_lost_read_cannot_redirect_a_request_to_a_different_topic(self):
+        from telegram_integration.contracts import Message, Context
+        await self.app.handle({'action':'monitor_enable'})
+        await self.event(101)
+        topic=2
+        async def message(group,identity): return Message(group,identity,'#codex greet',topic_id=topic)
+        async def context(group,identity,scope,*,upper_bound=None):
+            if topic==2:
+                raise TimeoutError()
+            return Context((await message(group,identity),))
+        self.telegram.message=message
+        self.telegram.context=context
+        self.assertEqual((await self.app.handle({'action':'dispatch_pending'}))['status'],'pending')
+        topic=3
+        self.assertEqual((await self.app.handle({'action':'dispatch_pending'}))['status'],'blocked')
+        self.assertEqual(self.codex.runs,[])
+
+    async def test_topic_change_during_routing_cannot_redirect_a_request(self):
+        from telegram_integration.contracts import Message, Context
+        await self.app.handle({'action':'monitor_enable'})
+        await self.event(101)
+        topics=iter((2,3))
+        async def message(group,identity):
+            return Message(group,identity,'#codex greet',topic_id=next(topics,3))
+        async def context(group,identity,scope,*,upper_bound=None):
+            return Context((await message(group,identity),))
+        self.telegram.message=message
+        self.telegram.context=context
+        self.assertEqual((await self.app.handle({'action':'dispatch_pending'}))['status'],'blocked')
+        self.assertEqual(self.codex.runs,[])

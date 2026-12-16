@@ -51,7 +51,7 @@ class TelethonAdapter:
             if raw.id<=after:
                 continue
             found[raw.id]=dict(kind='history_message',group_id=group_id,message_id=raw.id,
-                sender_id=raw.sender_id,text=raw.raw_text or '',
+                sender_id=raw.sender_id,text=raw.raw_text or '',topic_id=self.topic_id(raw),
                 created_at=raw.date.isoformat(),edited=bool(getattr(raw,'edit_date',None)),
                 forwarded=bool(getattr(raw,'fwd_from',None)))
         return [found[key] for key in sorted(found)]
@@ -123,6 +123,33 @@ class TelethonAdapter:
             raise Blocked('Resolved Telegram peer differs from the allowed group')
         self.access_guard(group_id)
         return peer
+
+    async def owner_only(self, group_id, owner):
+        """Use fresh full group metadata. A partial member page cannot prove exclusivity."""
+        peer = await self._peer(group_id)
+        if isinstance(peer, types.InputPeerChat):
+            result = await self.client(functions.messages.GetFullChatRequest(peer.chat_id))
+            full = result.full_chat
+            roster = full.participants
+            entity = next((chat for chat in result.chats if utils.get_peer_id(chat) == group_id), None)
+            return bool(isinstance(entity, types.Chat) and entity.creator and entity.participants_count == 1
+                        and not (entity.left or entity.deactivated or entity.migrated_to)
+                        and isinstance(roster, types.ChatParticipants) and len(roster.participants) == 1
+                        and full.id == roster.chat_id == peer.chat_id
+                        and isinstance(roster.participants[0], types.ChatParticipantCreator)
+                        and roster.participants[0].user_id == owner)
+        if not isinstance(peer, types.InputPeerChannel):
+            return False
+        result = await self.client(functions.channels.GetFullChannelRequest(peer))
+        full = result.full_chat
+        if full.id != peer.channel_id or getattr(full, 'participants_count', None) != 1:
+            return False
+        # Creator is perspective-specific to this authenticated Telegram account.
+        entity = next((chat for chat in result.chats if utils.get_peer_id(chat) == group_id), None)
+        return bool(isinstance(entity, types.Channel) and entity.megagroup and entity.creator
+                    and not (entity.left or entity.min or entity.broadcast or entity.username
+                             or entity.usernames or entity.has_geo or entity.has_link
+                             or getattr(full, 'linked_chat_id', None)))
 
     async def group_metadata(self, group_id):
         peer = await self._peer(group_id)
@@ -199,13 +226,18 @@ class TelethonAdapter:
             raise Blocked('Telegram returned an unexpected download destination')
 
     @staticmethod
+    def topic_id(message):
+        if isinstance(getattr(message,'action',None),types.MessageActionTopicCreate):
+            return message.id
+        header=getattr(message,'reply_to',None)
+        if header and getattr(header,'forum_topic',False):
+            return getattr(header,'reply_to_top_id',None) or header.reply_to_msg_id
+        return None
+
+    @staticmethod
     def _normalize(message):
         header=message.reply_to
-        topic_id=None
-        if header and getattr(header,'forum_topic',False):
-            topic_id=getattr(header,'reply_to_top_id',None) or header.reply_to_msg_id
-        if isinstance(message.action,types.MessageActionTopicCreate):
-            topic_id=message.id
+        topic_id=TelethonAdapter.topic_id(message)
         # Web previews enrich the selected URL's text; even a preview containing
         # a photo/document is not a separately selected attachment. Other media
         # (including unsupported types) must still block this text-only slice.
