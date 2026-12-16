@@ -310,3 +310,47 @@ included the first answer, and a final history read verified both turns
 completed exactly once. Two loopback provider requests, zero Telegram
 deliveries, no retry. This verified window closure only. A full app quit
 and visibility of the chat in the Desktop UI remain unverified.
+
+### Full Desktop exit and cold CLI start at `a44d369`
+
+Both runs used native CLI 0.177.4, temporary homes and a loopback model
+stub. The session running the tests was independent of Desktop. Window
+and process checks tracked the ChatGPT launcher and its bundled Codex
+processes separately from Orca.
+
+| Case | Observations | Counts per run |
+| --- | --- | --- |
+| Quit during T1 | The desktop app and both original Codex children exited before T1 completed. T1 finished while Desktop was absent. Desktop reopened with a new process before T2 began. | 2 turns, 2 provider requests, 0 Telegram deliveries |
+| Quit while idle | The app and its Codex children exited before C1 was created. T1 and T2 completed with Desktop closed. Desktop was reopened afterward. | 2 turns, 2 provider requests, 0 Telegram deliveries |
+
+In each case a fresh CLI process resumed C1 with the first answer present
+in T2's input. An independent history read confirmed both turns completed
+exactly once without a retry. The tests did not use a never-launched
+desktop login session, open the disposable chat in the UI or run a real
+model. They establish CLI continuity across an actual app quit.
+
+### Live Telegram controls and offline completion at `a44d369`
+
+The regular listener stayed stopped. The harness read the owner's test
+messages back from two private topics and passed them to the application
+in a disposable workspace. It used scripted turns and selected only each
+fresh request as model input. These runs verified Telegram transport and
+application behavior, without testing automatic event pickup or a live model.
+
+| Case | Observations | Scripted turns / text replies / files |
+| --- | --- | --- |
+| Queued cancellation | A direct #cancel reply withdrew the pending request before dispatch. | 0 / 1 / 0 |
+| Active cancellation | A direct #cancel targeted the exact active turn once. The request stayed running until interruption was confirmed. A partial draft survived. | 1 / 2 / 0 |
+| Explicit retry | After a planned block, #retry preserved the original request, chat, input bytes, task folder and prior result. The second run used a new client request ID. | 2 / 3 / 1 |
+| Test-client disconnect | The Telegram client disconnected during execution. The result was saved offline. Delivery paused in reporting. Reconnect reverified access after 2.28 seconds. Two recovery passes finished the same request without repeating any sends. | 1 / 1 / 1 |
+
+The first three cases suppressed progress and readiness messages. Readback
+verified the replies in their source topics, and the harness archived all
+six input messages and checked that no active markers remained. The last
+case had one finalized receipt and a byte-for-byte match on the document.
+
+A separate host Wi-Fi attempt expired without a radio change. The first
+scripted fixture also omitted required evidence for a prior attachment,
+so the application blocked that result. The corrected fixture isolated
+the fresh input. Actual host Wi-Fi loss during a turn remains pending.
+Live sign-in expiry and folder revocation are deferred to #56 and #57.
