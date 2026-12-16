@@ -8,10 +8,15 @@ import stat
 import uuid
 from dataclasses import asdict, replace
 from pathlib import Path
-from .authorization import TELEGRAM_ERRORS, require_sign_in, CodexAuthorizationRequired
-from . import interruption
+from .reconnection import TELEGRAM_TRANSIENT
+from .authorization import TELEGRAM_ERRORS, require_sign_in, CodexAuthorizationRequired, check_telegram, check_codex, setting
+from . import interruption, commands
 from .contracts import TurnInterrupted, Blocked, ChatBusy, StartRefused, CodexAdapter, TelegramAdapter, TaskInput
 from .attachments import owned_directory, family, digest, validate_evidence, FAMILIES
+
+def binding_released(task):
+    return task['status'] in ('finished', 'linked', 'cancelled')
+
 
 class Application:
     def __init__(self, database: Path, workspace: Path, telegram: TelegramAdapter, codex: CodexAdapter, catalog=None):
@@ -202,7 +207,9 @@ class Application:
 
     async def handle(self, command: dict) -> dict:
         """Keep held-event admission outside execution and monitoring ownership."""
-        if command.get('action') in ('monitor_status','status'):
+        if (command.get("action") in ("monitor_status", "status")
+                or (command.get("action") == "telegram_event"
+                    and commands.command_name(command.get("text", "")) in commands.READ_ONLY)):
             return await self._command(command)
         try:
             return await self._command(command)
@@ -249,6 +256,15 @@ class Application:
                         try:
                             if action in ('task','followup','chat_command','link') and self.monitoring.requires_recovery():
                                 return {'status':'blocked','reason':'A previous automatic request requires recovery before manual execution'}
+                            if action in ("task", "followup", "link", "chat_command", "reconcile_reports"):
+                                await check_telegram(self)
+                                if setting(self.db, "codex_owner"):
+                                    pause = await check_codex(self)
+                                    if pause:
+                                        return dict(pause, status="blocked")
+                            if action == 'recover':
+                                async with self.progress.during_dispatch():
+                                    return await self._handle(command)
                             if action == 'dispatch_pending':
                                 async with self.progress.during_dispatch():
                                     return await self.monitoring.dispatch()
@@ -257,13 +273,13 @@ class Application:
                             await self.codex.aclose()
                 finally:
                     fcntl.flock(ownership,fcntl.LOCK_UN)
-        except TELEGRAM_ERRORS:
-            pause = require_sign_in(self.db, 'telegram')
+        except (CodexAuthorizationRequired, *TELEGRAM_ERRORS) as exc:
+            pause = require_sign_in(self.db, 'codex' if isinstance(exc, CodexAuthorizationRequired) else 'telegram')
             if action != 'dispatch_pending':
                 pause['status'] = 'blocked'
             return pause
         except Exception as exc:
-            if action in ('configure','monitor_enable') and isinstance(exc, (OSError, asyncio.IncompleteReadError)):
+            if action in ('configure','monitor_enable') and isinstance(exc, TELEGRAM_TRANSIENT):
                 return {'status':'blocked','reason':'Telegram access check unavailable','transient':True}
             return {'status':'blocked','reason':str(exc)}
 
@@ -364,7 +380,7 @@ class Application:
         if saved is None:
             candidates = [p for p in projects if len(p.roots)==1]
             if interactive:
-                candidates = [p for p in candidates if p.name == metadata.name] or candidates
+                candidates = [p for p in candidates if p.name == metadata.name]
             choices = [{'project_id':p.id,'name':p.name,'cwd':str(p.roots[0])} for p in candidates]
             identity = self._remember({'kind':'project','group_id':group,'projects':choices,'prior':json.loads(row[0]) if row else None})
             return {'status':'project_choice','group_id':group,'choice_id':identity,
@@ -439,7 +455,7 @@ class Application:
             if (other_group,other_topic) != (group,topic) and self._task(task_id).get('chat_id') == selected['chat_id']:
                 raise Blocked('Selected chat already has another Telegram topic')
         previous = self._task(prior) if prior else None
-        if previous and previous['status'] not in ('finished','linked'):
+        if previous and not binding_released(previous):
             raise Blocked('Inspect unfinished topic work before linking another chat')
         if previous and previous['chat_id'] == selected['chat_id']:
             task = previous
@@ -448,7 +464,7 @@ class Application:
             retained = [t for t in retained if t.get('chat_id') == selected['chat_id'] and t.get('group_id') == group and t.get('topic_id') == topic and t.get('project_id') == project['project_id'] and t.get('cwd') == project['cwd']]
             if retained:
                 task = retained[-1]
-                if task['status'] not in ('finished','linked','cancelled'):
+                if not binding_released(task):
                     raise Blocked('Inspect unfinished selected chat work before linking')
             else:
                 task_id = uuid.uuid4().hex
@@ -515,6 +531,8 @@ class Application:
                 if (canonical or legacy) and observed.get('cwd') == task['cwd']:
                     return {'status':'legacy_cwd_verified_desktop_unverified' if legacy else 'server_verified_desktop_unverified','observations':observations}
                 await asyncio.sleep(0.2)
+            except CodexAuthorizationRequired:
+                raise
             except Exception as error:
                 observations.append({'error':str(error)})
                 break
@@ -770,7 +788,7 @@ class Application:
                     "SELECT 1 FROM trigger_requests WHERE group_id=? AND message_id=? "
                     "AND status IN ('pending','running','uncertain')",
                     (task['group_id'], task['message_id'])).fetchone()
-            if task['status'] not in ('finished','linked','cancelled') and not can_continue and not paused_continuation:
+            if not binding_released(task) and not can_continue and not paused_continuation:
                 raise Blocked('Task is not finished; inspect its state before continuing or retrying')
             # Follow-ups may choose a new source only inside the same group.
             if 'group_id' in c and int(c['group_id']) != task['group_id']:
@@ -814,7 +832,7 @@ class Application:
         (folder/f"input-{task['run']}.txt").write_text(text)
         (folder/f"context-{task['run']}.json").write_text(json.dumps([asdict(item) for item in context.messages],ensure_ascii=False))
         # These fields describe only the current run. Earlier artifacts remain on disk.
-        for key in ('cancel_request','codex_create_intent','client_request_id','turn_id','input_evidence','result_status','explanation','document',
+        for key in ('initiated_by','cancel_request','codex_create_intent','client_request_id','turn_id','input_evidence','result_status','explanation','document',
                     'report_ids','blocker_report_id','report_blocker','document_sha256','snapshot_sha256','terminal_error',
                     'output_directory','result_files','artifacts','reporting_version'):
             task.pop(key,None)
@@ -909,16 +927,10 @@ class Application:
             if task.get('cancel_request') and task.get('phase') == 'executing':
                 task['reason'] = 'Interruption uncertain. Inspect the original chat before retrying.'
                 task['cancel_request']['status'] = 'uncertain'
-            if task.get('phase') != 'reporting':
+            if task.get('phase') != 'reporting' and c.get('request_sequence') is None:
                 try:
                     await self._task_access(task)
                     text = 'Blocked: ' + task['reason']
-                    if c.get('request_sequence') is not None and not task.get('cancel_request'):
-                        if task.get('phase') in ('creating_chat', 'executing'):
-                            text = ('Codex outcome uncertain. Check #status and inspect the original '
-                                    'chat before repeating any work.')
-                        elif task.get('result_status') != 'blocked':
-                            text = 'Codex request blocked. Check #status and inspect the saved task before retrying.'
                     task['blocker_report_id'] = await self._send_generated(
                         'text', task['group_id'], task['message_id'], text, task['topic_id'])
                 except Exception as report_exc:

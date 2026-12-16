@@ -170,3 +170,24 @@ class DesktopQueueTests(unittest.IsolatedAsyncioTestCase):
         await self.event(104)
         self.assertEqual((await self.dispatch())['status'], 'finished')
         self.assertEqual(len((self.project/'starts').read_text().splitlines()), 2)
+
+    async def test_authorization_lost_while_resuming_desktop_wait(self):
+        from telegram_integration.authorization import CodexAuthorizationRequired
+        await self.prepare()
+        from telegram_integration.contracts import ChatBusy
+
+        async def busy(*args, **kwargs):
+            raise ChatBusy('Desktop active')
+
+        async def expire(*args, **kwargs):
+            await kwargs['on_turn_accepted']('known')
+            raise CodexAuthorizationRequired()
+
+        self.codex.run = busy
+        self.assertEqual((await self.dispatch())['status'], 'busy')
+        self.codex.run = expire
+        await self.dispatch()
+        report = await self.app.handle({'action': 'monitor_status'})
+        self.assertIn('codex', report['sign_in_required'])
+        task = await self.app.handle(dict(action='status', task_id=report['requests'][-1]['task_id']))
+        self.assertEqual(task['turn_id'], 'known')

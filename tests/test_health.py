@@ -125,7 +125,7 @@ class LocalHealth(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result['phase'], 'reporting')
         before = dict(telegram.remote)
         report = read_health(self.local)
-        self.assertEqual(report['recovery_blockers'], {'delivery': 1})
+        self.assertEqual(report['recovery_blockers'], {'delivery': 1, 'send': 1})
         self.assertEqual(telegram.remote, before)
         self.assertEqual(len(codex.runs), 1)
         self.assertNotIn(result['task_id'], json.dumps(report))

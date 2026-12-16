@@ -48,6 +48,7 @@ class Catchup:
                     raise Blocked('Catch-up observation lacks a timezone-aware creation timestamp')
                 observed.append((created,group,event['message_id'],event))
         outcomes=[]
+        matched = 0
         # Every admission and page cursor commits together. A crash or rejected
         # page leaves both untouched; duplicate identities also protect retries.
         for group,_,_,_ in pages:
@@ -60,11 +61,17 @@ class Catchup:
                     raise Blocked('Catch-up requires history observations, not forged new-message events')
                 outcome=await app.monitoring.handle(dict(event,action='telegram_event',account_id=int(account[0])),replay=True,commit=False,access_checked=True)
                 outcomes.append(outcome)
+                if 'after_sequence' in command and outcome['status'] in ('admitted', 'duplicate'):
+                    matched += app.db.execute(
+                        'SELECT COUNT(*) FROM trigger_requests WHERE account_id=? AND group_id=? AND message_id=? AND sequence>?',
+                        (int(account[0]), group, message, command['after_sequence'])).fetchone()[0]
                 if event.get('edited') and MARKER.search(event.get('text','')):
                     app.db.execute('INSERT OR IGNORE INTO catchup_uncertainties VALUES (?,?,?)',
                         (group,message,'Edited offline history cannot prove the original #codex marker; excluded unless a pristine new-message observation was already recorded'))
             for group,cutoff,after,events in pages:
                 app.db.execute('INSERT OR REPLACE INTO catchup_progress VALUES (?,?,?)',(group,cutoff,max([after]+[e['message_id'] for e in events])))
         return {'status':'caught_up','observed':len(observed),'admitted':sum(o['status']=='admitted' for o in outcomes),
+                'request_observations':matched,
+                'held':any(o['status']=='held' for o in outcomes),
                 'possibly_more':any(len(events)==size for _,_,_,events in pages),
                 'uncertainties':[dict(group_id=g,message_id=m,reason=r) for g,m,r in app.db.execute('SELECT * FROM catchup_uncertainties ORDER BY group_id,message_id')]}

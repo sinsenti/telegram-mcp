@@ -1,5 +1,6 @@
 """One optional, silent receipt per monitored request."""
 import asyncio
+import inspect
 from contextlib import asynccontextmanager
 import re
 import secrets
@@ -29,6 +30,8 @@ class Progress:
     def __init__(self, app):
         self.app = app
         self.retry_after = {}
+        # Absence means uncertain for legacy unacknowledged sends.
+        app.db.execute("CREATE TABLE IF NOT EXISTS prepared_receipts (sequence INTEGER PRIMARY KEY)")
         self.preview = None
         self.refreshing = False
         app.db.execute("""
@@ -119,14 +122,15 @@ class Progress:
                    account_id, status, random_id, p.message_id, rendered,
                    started, stage, changed, coalesce(json_extract(t.data, '$.phase'), json_extract(r.data, '$.outcome.phase')),
                    json_extract(t.data, '$.turn_id'), json_extract(t.data, '$.cancel_request.status'),
-                   json_extract(t.data, '$.client_request_id')
+                   json_extract(t.data, '$.client_request_id'), prepared.sequence
             FROM request_progress p JOIN trigger_requests r USING(sequence)
+            LEFT JOIN prepared_receipts prepared USING(sequence)
             LEFT JOIN tasks t ON t.id=json_extract(r.data, '$.task_id')
             WHERE NOT retired AND status != 'paused' AND terminal IS NOT status ORDER BY sequence
         """).fetchall()
         position = 0
         for (seq, group, source, topic, account, status, random_id, message, rendered,
-             started, previous, changed, phase, turn, cancellation, request_id) in rows:
+             started, previous, changed, phase, turn, cancellation, request_id, prepared) in rows:
             active = status in ('pending', 'running')
             if active:
                 position += 1
@@ -166,7 +170,7 @@ class Progress:
             text = f'{stage} · {duration}'
             if preview:
                 text += '\n' + preview
-            if text == rendered or app.control.is_group(group) or (random_id is not None and message is None):
+            if text == rendered or app.control.is_group(group) or (random_id is not None and message is None and not prepared):
                 continue
             try:
                 async with asyncio.timeout(3):
@@ -175,15 +179,34 @@ class Progress:
                     await app._access(group)
                     if not app.monitoring.delivery_allowed(seq):
                         continue
-                    if random_id is None:
-                        random_id = secrets.randbits(63)
+                    if message is None:
+                        random_id = random_id if random_id is not None else secrets.randbits(63)
                         with app.db:
-                            claimed = app.db.execute("""
-                                UPDATE request_progress SET random_id=?, initial_text=? WHERE sequence=? AND random_id IS NULL
-                            """, (random_id, text, seq)).rowcount
-                        if not claimed:
-                            continue
-                        message = await app.telegram.send_progress(group, source, text, topic, random_id=random_id)
+                            if not prepared:
+                                claimed = app.db.execute("""
+                                    UPDATE request_progress SET random_id=? WHERE sequence=? AND random_id IS NULL
+                                """, (random_id, seq)).rowcount
+                                if not claimed:
+                                    continue
+                                app.db.execute("INSERT INTO prepared_receipts VALUES (?)", (seq,))
+                            app.db.execute("""
+                                UPDATE request_progress SET initial_text=? WHERE sequence=?
+                                AND sequence IN (SELECT sequence FROM prepared_receipts)
+                            """, (text, seq))
+
+                        def before_rpc():
+                            # A crash beyond this point may have posted a message.
+                            with app.db:
+                                if not app.db.execute("DELETE FROM prepared_receipts WHERE sequence=?", (seq,)).rowcount:
+                                    raise RuntimeError('Receipt was already submitted')
+
+                        send = app.telegram.send_progress
+                        options = {'random_id': random_id}
+                        if 'before_rpc' in inspect.signature(send).parameters:
+                            options['before_rpc'] = before_rpc
+                        else:
+                            before_rpc()
+                        message = await send(group, source, text, topic, **options)
                         self.acknowledge(random_id, message)
                     else:
                         await app.telegram.edit_progress(group, message, text)

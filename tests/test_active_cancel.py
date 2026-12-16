@@ -156,3 +156,19 @@ class ActiveCancellationTests(unittest.IsolatedAsyncioTestCase):
             await self.app.handle({'action': 'recover'})
         self.assertEqual(sum('Interruption confirmed' in s[2] for s in self.sent), 1)
         self.assertEqual(await self.states(), [(101, 'cancelled')])
+
+    async def test_only_confirmed_interruption_releases_topic_for_relinking(self):
+        from telegram_integration.contracts import TurnInterrupted
+
+        async def listing(project_id, cwd):
+            return [dict(chat_id='replacement', title='New work', project_id=project_id, cwd=str(cwd))]
+
+        self.codex.list_chats = listing
+        self.result = TurnInterrupted('owned')
+        await self.app.handle(self.event(102, '#cancel'))
+        link = dict(action='link', group_id=10, topic_id=2)
+        self.assertEqual((await self.app.handle(link))['status'], 'busy')
+        await self.complete()
+        prompt = await self.app.handle(link)
+        result = await self.app.handle(dict(link, choice_id=prompt['choice_id'], choice=1))
+        self.assertEqual(result['status'], 'linked', result)

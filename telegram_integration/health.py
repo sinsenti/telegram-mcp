@@ -53,12 +53,14 @@ def _blockers(local, stopped):
                         WHEN phase IN ('executing', 'creating_chat') THEN 'execution'
                         ELSE 'attention'
                     END AS reason FROM pending
-                    WHERE phase IS NOT NULL AND status NOT IN ('linked', 'finished')
+                    WHERE phase IS NOT NULL AND status NOT IN ('linked', 'finished', 'cancelled')
                         AND (? OR status IN ('paused', 'blocked'))
                     UNION ALL
                     SELECT 'request' FROM trigger_requests
                     WHERE (status = 'uncertain' OR (? AND status = 'running'))
                         AND json_extract(data, '$.task_id') IS NULL
+                    UNION ALL SELECT 'send' FROM generated_sends WHERE status != 'confirmed'
+                    UNION ALL SELECT 'held' FROM held_events
                 )
                 SELECT reason, COUNT(*) FROM blockers GROUP BY reason
             """, (stopped, stopped)))
@@ -147,8 +149,11 @@ class ListenerHealth:
         self.codex = None
         self.check()
 
-    def activity(self, name):
-        self.failures.pop(name, None)
+    def activity(self, name, *, success=True):
+        if success:
+            self.failures.pop(name, None)
+        else:
+            self.failures[name] = self.failures.get(name, 0) + 1
         self.activity_at[name] = self.clock()
 
     async def watch(self):

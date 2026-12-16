@@ -179,3 +179,66 @@ class WorkerRecovery(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(runs), 1)
         self.assertTrue(self.codex.active_turn)
         release.set()
+
+    async def test_startup_recovery_turn_keeps_supervision_and_refresh_active(self):
+        await self.app.handle({'action': 'monitor_enable'})
+        await self.app.handle({'action': 'monitor_catch_up'})
+        allowed = self.telegram.allowed_groups
+
+        async def crash(folder):
+            if list((self.root/'tasks').glob('*/inputs-1.json')):
+                raise asyncio.CancelledError
+            return await allowed(folder)
+
+        self.telegram.allowed_groups = crash
+        with self.assertRaises(asyncio.CancelledError):
+            await self.app.handle({'action': 'dispatch_pending'})
+        self.telegram.allowed_groups = allowed
+        started = asyncio.Event()
+        refreshed = asyncio.Event()
+
+        async def hold(*args, **kwargs):
+            self.codex.active_turn = True
+            started.set()
+            await asyncio.Future()
+
+        async def sleep(seconds):
+            if seconds == 30:
+                refreshed.set()
+            await asyncio.Future()
+
+        self.codex.run = hold
+        self.start(sleep=sleep)
+        await asyncio.wait_for(started.wait(), 1)
+        report = await self.check()
+        self.assertEqual((report['dispatch'], report['refresh']), ('active_turn', 'active'))
+        self.assertTrue(refreshed.is_set())
+
+    async def test_persistent_history_failure_escalates_without_a_worker_exit(self):
+        passes = asyncio.Queue()
+        attempts = 0
+
+        async def offline(group, after, size):
+            nonlocal attempts
+            attempts += 1
+            if attempts in (2, 3):
+                raise TimeoutError('private failure')
+            return []
+
+        async def sleep(seconds):
+            if seconds != 30:
+                await asyncio.Future()
+            await passes.put(True)
+            await advance.get()
+
+        advance = asyncio.Queue()
+        self.telegram.history_page = offline
+        self.start(sleep=sleep, sync_references=False)
+        await asyncio.wait_for(passes.get(), 1)
+        for expected in [[], ['refresh'], []]:
+            advance.put_nowait(True)
+            await asyncio.wait_for(passes.get(), 1)
+            report = await self.check()
+            self.assertEqual('refresh' in report['worker_attention'], bool(expected))
+            if expected:
+                self.assertEqual(report['last_sync'], 100)

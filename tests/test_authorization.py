@@ -219,3 +219,14 @@ class AuthorizationTests(unittest.IsolatedAsyncioTestCase):
         observed = await adapter.observe_turn('known-chat', self.root, 'wanted-turn')
         self.assertEqual(observed.status, 'failed')
         self.assertNotIn('private detail', observed.reason)
+
+    async def test_manual_followup_respects_both_pinned_owners(self):
+        first = await self.dispatch()
+        command = dict(action='followup', task_id=first['task_id'], message_id=102, group_id=10)
+        self.codex.account_identity.return_value = 'another-person'
+        self.assertEqual((await self.app.handle(command)).get('service'), 'codex')
+        self.codex.account_identity.return_value = 'user:original-user'
+        self.telegram.self_id = AsyncMock(return_value=78)
+        for action in ['followup', 'reconcile_reports']:
+            self.assertEqual((await self.app.handle(dict(command, action=action))).get('service'), 'telegram')
+        self.assertEqual(len(self.codex.runs), 1)

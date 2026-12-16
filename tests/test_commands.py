@@ -155,3 +155,27 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
         await self.app.handle({'action': 'monitor_catch_up'})
         self.assertEqual((await self.app.handle({'action': 'monitor_status'}))['held_events'], [])
         self.assertEqual(len(self.sent), 1)
+
+    async def test_lost_help_ack_reconciles_exact_send_before_releasing_held_task(self):
+        identities = []
+
+        async def send(group, message, text, topic, *, random_id):
+            identities.append(random_id)
+            if len(identities) == 1:
+                raise TimeoutError('Lost acknowledgment')
+            return '203'
+
+        self.telegram.send_text = send
+        await self.app.handle(self.event(101, '#help'))
+        for identity in (102, 203):
+            self.assertEqual((await self.app.handle(self.event(identity, '#codex task')))['status'], 'held')
+        from telegram_integration.health import read_health
+        (self.root/'state.sqlite').symlink_to(self.root/'db')
+        self.assertEqual(read_health(self.root)['recovery_blockers'], {'send': 1, 'held': 2})
+        await self.app.close()
+        self.app = Application(self.root/'db', self.root/'tasks', self.telegram,
+                               self.codex, catalog=self.catalog)
+        await self.app.handle({'action': 'monitor_refresh'})
+        self.assertEqual(identities, [identities[0]] * 2)
+        report = await self.app.handle({'action': 'monitor_status'})
+        self.assertEqual([r['message_id'] for r in report['requests']], [102])

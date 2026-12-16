@@ -13,6 +13,12 @@ class TelegramAuthorizationRequired(ValueError):
     """An owner must sign in before monitoring can resume."""
 
 
+TELEGRAM_ERRORS = (errors.UnauthorizedError, errors.AuthKeyDuplicatedError, TelegramAuthorizationRequired)
+
+
+TELEGRAM_TRANSIENT = (errors.AuthKeyNotFound, OSError, asyncio.IncompleteReadError, errors.ServerError, errors.TimedOutError)
+
+
 class TelegramConnection:
     def __init__(self, client_factory, *, wait=None, clock=time.time):
         self.client_factory = client_factory
@@ -53,10 +59,10 @@ class TelegramConnection:
                 if not authorized:
                     raise TelegramAuthorizationRequired(TELEGRAM_HELP)
                 await serve(client)
-            except (errors.UnauthorizedError, errors.AuthKeyDuplicatedError, TelegramAuthorizationRequired) as exc:
+            except TELEGRAM_ERRORS as exc:
                 health.connection(False, False)
                 raise TelegramAuthorizationRequired(TELEGRAM_HELP) from exc
-            except (errors.AuthKeyNotFound, OSError, asyncio.IncompleteReadError, errors.ServerError, errors.TimedOutError):
+            except TELEGRAM_TRANSIENT:
                 pass
             finally:
                 await client.disconnect()

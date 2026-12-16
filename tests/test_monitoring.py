@@ -620,3 +620,61 @@ asyncio.run(main())
         self.telegram.context=context
         self.assertEqual((await self.app.handle({'action':'dispatch_pending'}))['status'],'blocked')
         self.assertEqual(self.codex.runs,[])
+
+    async def test_server_errors_before_and_after_claim_retry_the_same_request(self):
+        from telethon.errors import ServerError, TimedOutError
+        from telegram_integration.contracts import Message
+        await self.app.handle({'action': 'monitor_enable'})
+        await self.event(101)
+        faults = iter([ServerError(None, 'unavailable'), None, TimedOutError(None, 'timeout')])
+
+        async def message(group, identity):
+            failure = next(faults, None)
+            if failure:
+                raise failure
+            return Message(group, identity, '#codex first', topic_id=2)
+
+        self.telegram.message = message
+        for expected in ['pending', 'pending', 'finished']:
+            outcome = await self.app.handle({'action': 'dispatch_pending'})
+            self.assertEqual(outcome['status'], expected, outcome)
+        self.assertEqual(len(self.codex.runs), 1)
+
+    async def test_recovery_rechecks_captured_trigger_before_creating_chat(self):
+        from telegram_integration.application import Application
+        import asyncio
+        from telegram_integration.contracts import Message
+        await self.app.handle({'action': 'monitor_enable'})
+        await self.event(101)
+        allowed = self.telegram.allowed_groups
+
+        async def stop_after_capture(folder):
+            if list((self.root/'tasks').glob('*/inputs-1.json')):
+                raise asyncio.CancelledError
+            return await allowed(folder)
+
+        async def message(group, identity):
+            return Message(group, identity, '#codex first', topic_id=2)
+
+        self.telegram.message = message
+        self.telegram.allowed_groups = stop_after_capture
+        with self.assertRaises(asyncio.CancelledError):
+            await self.app.handle({'action': 'dispatch_pending'})
+        self.telegram.allowed_groups = allowed
+        await self.app.close()
+        self.app = Application(self.root/'db', self.root/'tasks', self.telegram, self.codex, catalog=self.catalog)
+        replies = iter([TimeoutError(), 'withdrawn'])
+
+        async def changed(group, identity):
+            reply = next(replies)
+            if isinstance(reply, Exception):
+                raise reply
+            return Message(group, identity, reply, topic_id=2)
+
+        self.telegram.message = changed
+        await self.app.handle({'action': 'recover'})
+        self.assertFalse(self.codex.created)
+        await self.app.handle({'action': 'recover'})
+        self.assertFalse(self.codex.created)
+        status = await self.app.handle({'action': 'monitor_status'})
+        self.assertEqual(status['requests'][0]['status'], 'cancelled')

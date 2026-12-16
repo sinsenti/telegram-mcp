@@ -6,8 +6,9 @@ Only fully captured work with no external intent may enter the normal start path
 import json
 from pathlib import Path
 from .attachments import digest, owned_directory
-from .authorization import check_telegram, check_codex
+from .authorization import check_telegram, check_codex, TELEGRAM_ERRORS, CodexAuthorizationRequired
 from . import interruption
+from .reconnection import TELEGRAM_TRANSIENT
 from .contracts import TurnInterrupted, Blocked, ChatBusy, RunResult, InputEvidence, TaskInput, ResultArtifact
 
 class Recovery:
@@ -70,6 +71,9 @@ class Recovery:
             elif observation.status in ('interrupted','failed'):
                 task['phase']='terminal_'+observation.status
             task['reason']=observation.reason or 'Access remains paused; known turn is '+observation.status
+        except (CodexAuthorizationRequired, *TELEGRAM_ERRORS):
+            self.app.monitoring.recovery_due = True
+            raise
         except Exception as exc:
             task['reason']=str(exc)
         task['status']='paused'; self.app._save(task)
@@ -96,6 +100,7 @@ class Recovery:
     async def one(self, task):
         app=self.app; phase=task.get('phase')
         task.pop('owner_guidance',None)
+        task.pop('observed_running', None)
         try:
             await interruption.report(app, task)
             if task.get('status') == 'cancelled': return task
@@ -117,6 +122,21 @@ class Recovery:
                     raise Blocked('Captured work has an external intent; reconcile it before continuing')
                 text=self.snapshot(task); inputs=self.inputs(task)
                 await self.validate_route(task)
+                monitored = app.db.execute("""
+                    SELECT 1 FROM trigger_requests WHERE group_id=? AND message_id=?
+                    AND json_extract(data, '$.task_id')=?
+                """, (task['group_id'], task['message_id'], task['task_id'])).fetchone()
+                if monitored:
+                    try:
+                        trigger = await app.monitoring.read_trigger(
+                            task['group_id'], task['message_id'], task['topic_id'])
+                    except TELEGRAM_TRANSIENT:
+                        app.monitoring.recovery_due = True
+                        return dict(task, status='pending', reason='Waiting to verify the original request.')
+                    if trigger is None:
+                        task.update(status='cancelled', reason='Original request withdrawn.')
+                        app._save(task)
+                        return task
                 result=await app._start_captured(task,text,inputs)
                 await app._finish_result(task,result,inputs)
             elif phase == 'terminal_result':
@@ -133,6 +153,8 @@ class Recovery:
                 raise Blocked('Chat creation outcome is unresolved; no replacement chat will be created')
             elif phase == 'executing':
                 observation=await self.observe(task)
+                if observation.status in ('inProgress', 'running'):
+                    task['observed_running'] = True
                 if observation.status=='unknown':
                     task['owner_guidance']='Turn outcome is uncertain. Inspect the original chat before deciding whether to retry.'
                 if observation.status=='completed':
@@ -162,6 +184,9 @@ class Recovery:
             await interruption.stopped(app, task, exc.turn_id)
         except ChatBusy:
             return task
+        except (CodexAuthorizationRequired, *TELEGRAM_ERRORS):
+            self.app.monitoring.recovery_due = True
+            raise
         except Exception as exc:
             task.update(status='blocked',reason=str(exc)); app._save(task)
         return task
@@ -185,6 +210,6 @@ class Recovery:
                 outcome = task
             else:
                 outcome=await self.one(task)
-            app.monitoring.record_recovery_outcome(outcome)
+            await app.monitoring.record_recovery_outcome(outcome)
             outcomes.append(outcome)
         return {'status':'blocked' if any(t['status'] in ('blocked','paused') for t in outcomes) else 'recovered','tasks':outcomes}

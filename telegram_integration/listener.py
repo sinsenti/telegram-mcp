@@ -50,12 +50,22 @@ async def listen(application, client, *, sync_references=True, health=None, diag
     client.add_event_handler(mapping,events.Raw())
     client.add_event_handler(receive,events.NewMessage())
     client.add_event_handler(edited,events.MessageEdited())
-    async def catch_up():
-        outcome=await application.handle({'action':'monitor_catch_up'})
+    async def catch_up(**options):
+        outcome=await application.handle(dict(action='monitor_catch_up', **options))
         if health and outcome['status']=='caught_up':
             health.synced()
         return outcome
     async def worker():
+        nonlocal startup_pending
+        if startup_pending:
+            recovery = await application.handle({'action': 'recover'})
+            record('recover', recovery)
+            if control:
+                summary = alerts.recovery_notice(application, seconds, discovery, before, recovery) if summarize else None
+                await alerts.notify_control(application, control, health, summary)
+            startup_pending = False
+            if revoked.is_set():
+                return
         while True:
             outcome=await application.handle({'action':'dispatch_pending'})
             record('dispatch_pending', outcome)
@@ -64,11 +74,19 @@ async def listen(application, client, *, sync_references=True, health=None, diag
     async def refresh():
         while True:
             await sleep(30)
-            record('monitor_refresh', await application.handle({'action':'monitor_refresh'}))
-            record('monitor_catch_up', await catch_up())
-            if sync_references:
-                record('sync_references', await application.handle({'action':'sync_references'}))
-            if health: health.activity('refresh')
+            refreshed = await application.handle({'action': 'monitor_refresh'})
+            record('monitor_refresh', refreshed)
+            success = refreshed['status'] == 'monitoring'
+            if success:
+                caught = await catch_up()
+                record('monitor_catch_up', caught)
+                success = caught['status'] == 'caught_up'
+            if success and sync_references:
+                references = await application.handle({'action': 'sync_references'})
+                record('sync_references', references)
+                success = references['status'] == 'synchronized'
+            if health:
+                health.activity('refresh', success=success)
     tasks = {}
     def restart(name):
         if name in tasks:
@@ -84,21 +102,19 @@ async def listen(application, client, *, sync_references=True, health=None, diag
         if outcome.get('transient'): raise ConnectionError()
         if outcome['status']!='monitoring':
             raise ValueError('Monitoring activation failed; inspect status before retrying')
+        control = outcome.get('control_group', {}).get('group_id')
+        if control and connection:
+            before = alerts.request_states(application)
         ready.set()
         await client.catch_up()
         if connection: connection.synchronized()
         seconds = connection.outage_seconds if connection else None
-        control = outcome.get('control_group', {}).get('group_id')
         summarize = control and seconds is not None and seconds > 120
-        discovery = await catch_up()
+        discovery = await catch_up(after_sequence=max(before, default=0)) if summarize else await catch_up()
         record('monitor_catch_up', discovery)
         if summarize:
-            before = alerts.request_states(application)
-        recovery = await application.handle({'action':'recover'})
-        record('recover', recovery)
-        if control:
-            summary = alerts.recovery_notice(application, seconds, discovery, before, recovery) if summarize else None
-            await alerts.notify_control(application, control, health, summary)
+            discovery['new_requests'] = len(alerts.request_states(application).keys() - before.keys())
+        startup_pending = True
         restart('dispatch')
         restart('refresh')
         if health:

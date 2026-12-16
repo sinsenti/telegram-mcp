@@ -185,3 +185,36 @@ class CancellationTests(unittest.IsolatedAsyncioTestCase):
                                self.codex, catalog=self.catalog)
         await self.app.handle(self.event(210, '#codex edited', kind='history_message'))
         self.assertEqual(await self.states(), [(101, 'cancelled')])
+
+    async def test_read_only_command_does_not_apply_hold_after_a_failed_drain(self):
+        await self.app.handle(self.event(101, '#codex task'))
+        ids = []
+
+        async def lost(group, reply, text, topic, *, random_id):
+            ids.append(random_id)
+            raise TimeoutError()
+
+        send = self.telegram.send_text
+        self.telegram.send_text = lost
+        await self.app.handle(self.event(102, '#help'))
+        await self.app.handle(self.event(103, '#cancel'))
+        self.telegram.send_text = send
+        source = self.sources.pop(103)
+        await self.app.handle(dict(action='telegram_send_ack', random_id=ids[0], message_id=204))
+        self.sources[103] = source
+        await self.app.handle(self.event(105, '#status'))
+        self.assertEqual(await self.states(), [(101, 'pending')])
+        await self.app.handle({'action': 'monitor_refresh'})
+        self.assertEqual(await self.states(), [(101, 'cancelled')])
+
+    async def test_cancel_selection_is_bound_to_a_telegram_sized_page(self):
+        for identity in range(101, 351):
+            await self.app.handle(self.event(identity, '#codex task'))
+        await self.app.handle(self.event(351, '#cancel'))
+        pages = [text for _, reply, text, _ in self.sent if reply == 351]
+        self.assertTrue(all(len(page.encode('utf-16-le')) <= 8000 for page in pages))
+        self.assertIn('250. Request 350', pages[-1])
+        await self.app.handle(self.event(401, '250', reply=202))
+        self.assertEqual((await self.states())[-1], (350, 'pending'))
+        await self.app.handle(self.event(402, '250', reply=201 + len(pages)))
+        self.assertEqual((await self.states())[-1], (350, 'cancelled'))

@@ -2,8 +2,8 @@
 import json
 from pathlib import Path
 
-from .authorization import check_codex, check_telegram
-from .contracts import Blocked
+from .authorization import CodexAuthorizationRequired, check_codex, check_telegram
+from .contracts import Blocked, attempt_identity
 from .recovery import Recovery
 
 
@@ -20,23 +20,21 @@ async def retry_candidates(app, source):
         if not event.get('task_id') or outcome.get('topic_id') != source.topic_id:
             continue
         task = app._task(event['task_id'])
-        if (task.get('status') != 'blocked' or task['run'] != outcome.get('run')
+        if (task.get('initiated_by', 0) >= source.message_id
+                or task.get('status') != 'blocked' or task['run'] != outcome.get('run')
                 or task['message_id'] != event['message_id']):
             continue
         uncertain = task.get('phase') == 'executing'
         label = f"Request {task['message_id']}, attempt {task['run']}"
         if uncertain:
             label += ' — Check the original chat first. Retrying an uncertain turn can duplicate work.'
-        targets.append(dict(sequence=sequence, task_id=task['task_id'], run=task['run'],
-                            message_id=task['message_id'], chat_id=task['chat_id'],
-                            client_request_id=task.get('client_request_id'), label=label, confirm=uncertain))
+        targets.append(dict(attempt_identity(task), sequence=sequence, label=label, confirm=uncertain))
     return targets
 
 
 def matches(task, target):
     return task['status'] == 'blocked' and all(
-        task.get(key) == target.get(key)
-        for key in ('task_id', 'run', 'message_id', 'chat_id', 'client_request_id')
+        value == target.get(key) for key, value in attempt_identity(task).items()
     )
 
 
@@ -112,6 +110,8 @@ async def dispatch_retry(app):
         if not task.get('chat_id'):
             raise Blocked('Unknown chat')
         await recovery.validate_route(task)
+    except CodexAuthorizationRequired:
+        raise
     except Blocked:
         return await refuse(app, sequence, task, 'Verify the original project and chat before #retry.')
     try:
@@ -123,7 +123,7 @@ async def dispatch_retry(app):
     # a lost start against its exact correlation before considering a new turn.
     if task['phase'] not in ('terminal_failed', 'terminal_interrupted') and task.get('result_status') != 'blocked':
         task = await recovery.one(task)
-        app.monitoring.record_recovery_outcome(task)
+        await app.monitoring.record_recovery_outcome(task)
         if task['phase'] == 'executing' and not (target['confirm'] and task.get('owner_guidance')):
             return await refuse(app, sequence, task, 'Original turn is running or could not be verified. No retry started.')
         if task['phase'] not in ('executing', 'terminal_failed', 'terminal_interrupted'):
@@ -139,11 +139,13 @@ async def dispatch_retry(app):
         return await refuse(app, sequence, task, 'Original request withdrawn. No retry started.')
     try:
         attempt = new_attempt(task)
+        attempt['initiated_by'] = target.get('command_id', task['message_id'])
         recovery.snapshot(attempt)
         recovery.inputs(attempt)
     except (Blocked, OSError, KeyError):
         return await refuse(app, sequence, task, 'Retry inputs are unavailable or changed. Check the task folder.')
     event.pop('outcome')
+    event.pop('blocker_notification', None)
     event.setdefault('attempts', []).append(task)
     with app.db:
         claimed = app.db.execute("""
@@ -155,5 +157,5 @@ async def dispatch_retry(app):
             return {'status': 'blocked', 'reason': 'Retry is no longer authorized.'}
         app._save(attempt)
     task = await recovery.one(attempt)
-    app.monitoring.record_recovery_outcome(task)
+    await app.monitoring.record_recovery_outcome(task)
     return task

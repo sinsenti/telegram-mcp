@@ -3,7 +3,8 @@ from contextlib import nullcontext
 from enum import StrEnum
 import json
 import re
-from .authorization import check_codex, check_telegram, TELEGRAM_ERRORS, sign_in_required, renewed, TelegramAuthorizationRequired
+from .reconnection import TELEGRAM_TRANSIENT
+from .authorization import CodexAuthorizationRequired, check_codex, check_telegram, TELEGRAM_ERRORS, sign_in_required, renewed, TelegramAuthorizationRequired
 from .routing_commands import RoutingCommands
 from . import commands, request_actions
 from .contracts import Blocked, MissingMessage
@@ -112,8 +113,10 @@ class Monitoring:
                 if not json.loads(data).get('task_id'):
                     app.db.execute("UPDATE trigger_requests SET status='pending' WHERE sequence=? AND status='running'",(sequence,))
 
-    def record_recovery_outcome(self, task):
+    async def record_recovery_outcome(self, task):
         """Reconcile only the current claimed run; retain historical outcomes."""
+        if task.get('status') == 'pending':
+            return
         self.update_matching_delivery_outcome(task)
         app=self.app
         with app.db:
@@ -127,6 +130,9 @@ class Monitoring:
                 if task.get('phase') in ('creating_chat','executing'): status='uncertain'
                 request['outcome']=task
                 app.db.execute('UPDATE trigger_requests SET status=?,data=? WHERE sequence=?',(status,json.dumps(request),sequence))
+
+        if task.get('status') == 'blocked' and not task.get('observed_running'):
+            await self.reconcile_blockers()
 
     async def handle(self, c, *, replay=False, commit=True, access_checked=False):
         app=self.app
@@ -190,6 +196,8 @@ class Monitoring:
                     if group not in groups:
                         app.db.execute("UPDATE monitoring_groups SET status='disabled' WHERE group_id=?",(group,))
                         app.db.execute("UPDATE trigger_requests SET status='paused' WHERE group_id=? AND status='pending'",(group,))
+            if c['action'] in ('monitor_refresh', 'monitor_enable'):
+                await app.outgoing.reconcile(controls_only=True)
             if groups and c['action']=='monitor_enable':
                 app.progress.retry_after.clear()
                 await check_codex(app)
@@ -299,19 +307,20 @@ class Monitoring:
         """Persist the source-specific outcome before its journaled Telegram effect."""
         app=self.app
         outcome=event['outcome']
-        text='Codex request blocked: '+str(outcome.get('reason','More information is required'))[:1400]
+        text = 'Codex request blocked. Check the original message and project locally before posting a fresh #codex request.'
         if outcome.get('phase') == 'reporting':
             text = ('Codex finished, but delivery is incomplete. Check #status and reconcile '
                     'the saved result before starting any new work.')
         elif outcome.get('status')=='project_choice':
-            choices=outcome.get('choices',[])
-            text+='\n'+ '\n'.join(f"{item['choice']}. {item['name']}"[:160] for item in choices[:10])
-            text+=f"\nSelect a project with the integration's project command: choice_id={outcome['choice_id']}, choice=<number>, group_id={event['group_id']}. Then post a fresh #codex request."
-            if len(choices)>10:
-                text+='\nMore projects are available in the returned project choices.'
-        else:
-            text+='\nResolve this blocker, then post a fresh #codex request.'
-        event['blocker_notification']={'operation_key':f'request:{sequence}:blocker','status':'pending'}
+            text = 'Choose a matching project with #project or assign it locally. Then post a fresh #codex request.'
+        elif outcome.get('phase') in ('creating_chat', 'executing'):
+            text = 'Codex outcome uncertain. Check #status and inspect the original chat before repeating any work.'
+        elif outcome.get('task_id'):
+            text = 'Codex request blocked. Check #status and inspect the saved task before retrying.'
+        key = f'request:{sequence}:blocker'
+        if outcome.get('run'):
+            key += f":{outcome['run']}"
+        event['blocker_notification']={'operation_key':key,'status':'pending'}
         with app.db:
             app.db.execute('UPDATE trigger_requests SET data=? WHERE sequence=?',(json.dumps(event),sequence))
         try:
@@ -328,7 +337,10 @@ class Monitoring:
         """Bounded recovery includes the gap before an outgoing row was created."""
         rows=self.app.db.execute("""
             SELECT sequence,data FROM trigger_requests
-            WHERE status='blocked' AND json_extract(data,'$.task_id') IS NULL
+            WHERE status IN ('blocked','uncertain')
+              AND json_extract(data,'$.outcome.blocker_report_id') IS NULL
+              AND json_extract(data,'$.outcome.observed_running') IS NULL
+              AND json_extract(data,'$.outcome.sign_in') IS NULL
               AND json_extract(data,'$.outcome.status') IN ('blocked','project_choice')
               AND COALESCE(json_extract(data,'$.blocker_notification.status'),'')!='confirmed'
             ORDER BY sequence LIMIT 10
@@ -336,14 +348,15 @@ class Monitoring:
         for sequence,data in rows:
             await self.notify_blocker(sequence,json.loads(data))
 
-    def cancel_pending(self, sequence):
+    def cancel_pending(self, sequence, initiated_by=None):
         """Withdraw a queued request and release its exact captured run together."""
         with self.app.db as db:
             row = db.execute("""
                 UPDATE trigger_requests SET status='cancelled'
                 WHERE sequence=? AND status='pending'
+                    AND (? IS NULL OR COALESCE(json_extract(data, '$.outcome.initiated_by'), message_id)=?)
                 RETURNING data
-            """, (sequence,)).fetchone()
+            """, (sequence, initiated_by, initiated_by)).fetchone()
             if not row:
                 return False
             request = json.loads(row[0])
@@ -399,7 +412,7 @@ class Monitoring:
             trigger=await self.read_trigger(group,message,event.get('source_topic_id',event.get('topic_id')))
         except TELEGRAM_ERRORS:
             raise
-        except OSError:
+        except TELEGRAM_TRANSIENT:
             return {'status':'pending','reason':'Telegram read unavailable. Retrying the original request.'}
         except Exception as error:
             event['outcome']={'status':'blocked','reason':str(error)}
@@ -425,10 +438,16 @@ class Monitoring:
                         or (task['group_id'],task['message_id'],task['topic_id']) != (group,message,trigger.topic_id)):
                     raise Blocked('Waiting request no longer matches the original task')
                 task.update(phase='captured', status='running')
+                app._save(task)
                 outcome = await Recovery(app).one(task)
+                if outcome['status'] == 'pending':
+                    # No external start. Recovery still owns this captured run.
+                    return outcome
             else:
                 outcome=await app._handle(dict(action='task',group_id=group,message_id=message,scope='topic',destination='project',context_upper_bound=message,request_sequence=sequence,source_topic_id=trigger.topic_id))
-        except (ConnectionError, TimeoutError, *TELEGRAM_ERRORS) as error:
+        except CodexAuthorizationRequired:
+            raise
+        except (*TELEGRAM_TRANSIENT, *TELEGRAM_ERRORS) as error:
             # Only an unbound claim precedes every external task effect.
             with app.db:
                 released=app.db.execute(
@@ -452,6 +471,6 @@ class Monitoring:
                 status='uncertain'
         with app.db:
             app.db.execute("UPDATE trigger_requests SET status=CASE WHEN status='paused' THEN 'paused' ELSE ? END,data=? WHERE sequence=?",(status,json.dumps(event),sequence))
-        if status=='blocked' and (not event.get('task_id') or outcome.get('phase') == 'reporting'):
+        if status in ('blocked', 'uncertain') and not outcome.get('blocker_report_id') and not outcome.get('sign_in'):
             await self.notify_blocker(sequence,event)
         return outcome

@@ -316,3 +316,104 @@ class RetryTests(unittest.IsolatedAsyncioTestCase):
         await self.app.handle({'action': 'recover'})
         self.assertEqual((await self.dispatch())['status'], 'idle')
         self.assertEqual(sum('Interruption confirmed' in text for _, _, text, _ in self.sent), 1)
+
+    async def test_delayed_actions_cannot_target_a_newer_retry(self):
+        await self.dispatch()
+        await self.command(104)
+        self.success = lambda turn: RunResult('Blocked', 'Still blocked', turn, status='blocked')
+        run = self.codex.run
+        interruptions = []
+
+        async def interrupt(*args):
+            interruptions.append(args)
+
+        async def delayed(*args, **kwargs):
+            result = await run(*args, **kwargs)
+            await self.command(102, '#cancel')
+            return result
+
+        self.codex.interrupt_turn = interrupt
+        self.codex.run = delayed
+        await self.dispatch()
+        await self.restart()
+        await self.command(103)
+        await self.dispatch()
+        self.assertEqual((len(interruptions), len(self.starts)), (0, 2))
+
+    async def test_failed_retry_posts_one_separate_safe_notice_across_recovery(self):
+        await self.dispatch()
+        await self.command()
+        self.success = lambda turn: RunResult('Blocked', '/private/secret', turn, status='blocked')
+        before = len(self.sent)
+        result = await self.dispatch()
+        self.assertEqual(result['status'], 'blocked')
+        await self.restart()
+        await self.app.handle({'action': 'recover'})
+        await self.dispatch()
+        self.assertEqual(len(self.sent), before + 1)
+        group, reply, text, topic = self.sent[-1]
+        self.assertEqual((group, reply, topic), (10, 101, 2))
+        self.assertIn('#status', text)
+        self.assertNotIn('secret', text)
+
+    async def test_cancel_predating_a_retry_cannot_withdraw_a_desktop_wait(self):
+        from telegram_integration.contracts import ChatBusy
+
+        async def busy(*args, **kwargs):
+            raise ChatBusy('Desktop active')
+
+        await self.dispatch()
+        await self.command(104)
+        run = self.codex.run
+        self.codex.run = busy
+        self.assertEqual((await self.dispatch())['status'], 'busy')
+        await self.command(103, '#cancel')
+        self.codex.run = run
+        self.assertEqual((await self.dispatch())['status'], 'finished')
+        self.assertEqual(len(self.starts), 2)
+
+    async def test_codex_expiry_verifying_placement_preserves_queued_retry(self):
+        from telegram_integration.authorization import CodexAuthorizationRequired
+
+        await self.dispatch()
+        await self.command()
+        observe = self.codex.observe_chat
+
+        async def expired(*args):
+            raise CodexAuthorizationRequired()
+
+        self.codex.observe_chat = expired
+        paused = await self.dispatch()
+        self.assertEqual(paused.get('service'), 'codex')
+        self.codex.observe_chat = observe
+        self.assertEqual((await self.dispatch())['status'], 'finished')
+        self.assertEqual(len(self.starts), 2)
+
+    async def test_transient_revalidation_of_waiting_retry_does_not_report_failure(self):
+        from telegram_integration.contracts import ChatBusy
+
+        async def busy(*args, **kwargs):
+            raise ChatBusy('Desktop active')
+
+        await self.dispatch()
+        await self.command()
+        run = self.codex.run
+        self.codex.run = busy
+        self.assertEqual((await self.dispatch())['status'], 'busy')
+        self.codex.run = run
+        message = self.telegram.message
+        reads = 0
+
+        async def unavailable(*args):
+            nonlocal reads
+            reads += 1
+            if reads == 2:
+                raise TimeoutError()
+            return await message(*args)
+
+        self.telegram.message = unavailable
+        self.assertEqual((await self.dispatch())['status'], 'pending')
+        status = await self.app.handle(dict(action='monitor_status'))
+        self.assertNotEqual(status['requests'][0]['status'], 'blocked')
+        await self.dispatch()
+        self.assertEqual(len(self.starts), 2)

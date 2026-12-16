@@ -452,6 +452,24 @@ class ProgressTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('Running · 1m 00s', [text for _, _, text in self.edits])
 
 
+    async def test_pre_rpc_failure_restores_receipt_with_original_identity(self):
+        ids = []
+        send = self.telegram.send_progress
+
+        async def offline(group, source, text, topic, *, random_id, before_rpc=None):
+            ids.append(random_id)
+            if len(ids) == 1:
+                raise ConnectionError("peer lookup failed")
+            before_rpc()
+            return await send(group, source, text, topic, random_id=random_id)
+
+        self.telegram.send_progress = offline
+        await self.event(topic_id=2)
+        await self.restart()
+        self.assertEqual(ids, [ids[0]] * 2)
+        self.assertEqual(len(self.sent), 1)
+
+
 class ProgressAdapterTests(unittest.IsolatedAsyncioTestCase):
     async def test_only_admission_uses_silent_send_and_updates_are_raw_edits(self):
         client = Client()

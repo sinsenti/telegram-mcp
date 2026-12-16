@@ -18,8 +18,11 @@ def recovery_notice(app, seconds, discovery, before, recovery):
     queued = sum(status == 'pending' for status in after.values())
     missed = recovered = 'unknown'
     if discovery.get('status') == 'caught_up':
-        missed = discovery['admitted']
-        if discovery['possibly_more'] or discovery['uncertainties']:
+        # Both history and replayed live events can win the same SQLite claim.
+        # Live-only arrivals outside the page cannot be dated to the outage.
+        missed = discovery['request_observations']
+        if (discovery['possibly_more'] or discovery['uncertainties'] or discovery['held']
+                or missed != discovery['new_requests']):
             missed = f'at least {missed} (incomplete)'
     if recovery.get('status') == 'recovered' or recovery.get('tasks'):
         recovered = sum(status != 'finished' and after.get(key) == 'finished'

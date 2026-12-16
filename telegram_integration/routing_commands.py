@@ -4,6 +4,9 @@ from collections import Counter
 from dataclasses import dataclass
 from time import monotonic
 
+from .commands import command_source
+from .contracts import numbered_pages
+
 
 def display(value, fallback):
     if re.search(r"[/\\]|\b(?:token|secret|password|api[_-]?key|bearer)\b|\S{40,}", value, re.I):
@@ -15,17 +18,10 @@ def choice_pages(choices, noun, label):
     names = [display(item[label], noun.title()) for item in choices]
     counts = Counter(names)
     heading = f'Reply directly with a {noun} number within 10 minutes'
-    text = heading
-    first = 1
-    for item, name in zip(choices, names):
+    for index, (item, name) in enumerate(zip(choices, names)):
         if counts[name] > 1:
-            name += ' · ' + display(item[f'{noun}_id'][-8:], 'ID hidden')
-        line = f"\n{item['choice']}. {name}"
-        if len((text + line).encode('utf-16-le')) > 8192:
-            yield text, range(first, item['choice'])
-            text, first = heading, item['choice']
-        text += line
-    yield text, range(first, len(choices) + 1)
+            names[index] += ' · ' + display(item[f'{noun}_id'][-8:], 'ID hidden')
+    return numbered_pages(heading, names)
 
 
 @dataclass(frozen=True)
@@ -51,8 +47,8 @@ class RoutingCommands:
         key = f'routing:{group}:{message}'
         if app.db.execute('SELECT 1 FROM generated_sends WHERE id=?', (key,)).fetchone():
             return {'status': 'duplicate'}
-        source = await app._read(group, message)
-        if source.text != event['text']:
+        source = await command_source(app, event)
+        if source is None:
             return {'status': 'ignored'}
         scope = group, source.topic_id
         token = source.text.strip().lower()
@@ -102,6 +98,8 @@ class RoutingCommands:
                 self.prompts[scope] = pages
                 return outcome
             text = f'No eligible Codex {noun}s are available.'
+            if noun == 'project':
+                text = 'No matching project. Assign it locally or match the group name and send #project again.'
         elif status == 'busy':
             text = f"Execution is active. Send #{command['action']} again when it finishes."
         else:
