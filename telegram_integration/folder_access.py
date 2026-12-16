@@ -26,6 +26,16 @@ class FolderAccess:
             if previous.get('run')==task.get('run') and previous.get('interruption') and (not task.get('interruption') or task['interruption'].get('status')=='requested'):
                 task['interruption']=previous['interruption']
 
+    async def revoke_removed(self, groups):
+        app=self.app
+        known={row[0] for row in app.db.execute('SELECT group_id FROM monitoring_groups')}
+        known.update(json.loads(row[0])['group_id'] for row in app.db.execute('SELECT data FROM tasks'))
+        for group in known-groups:
+            await self.revoke(group,interrupt=False)
+        # Gate every removed group before awaiting any remote interruption.
+        for group in known-groups:
+            await self.interrupt_group(group)
+
     async def revoke(self, group, *, interrupt=True):
         app=self.app
         epoch,enabled=self.state(group)

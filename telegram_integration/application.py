@@ -6,7 +6,7 @@ import os
 import sqlite3
 import stat
 import uuid
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from .contracts import Blocked, ChatBusy, StartRefused, CodexAdapter, TelegramAdapter, TaskInput
 from .attachments import owned_directory, family, digest, validate_evidence, FAMILIES
@@ -29,6 +29,8 @@ class Application:
         self.reference_lock = asyncio.Lock()
         from .folder_access import FolderAccess
         self.folder_access = FolderAccess(self)
+        from .control import ControlGroup
+        self.control = ControlGroup(self)
         if hasattr(telegram,'set_access_guard'):
             telegram.set_access_guard(self.folder_access.check_enabled)
         from .monitoring import Monitoring
@@ -93,6 +95,7 @@ class Application:
             raise Blocked('Group access was revoked during access validation')
 
     async def _task_access(self, task):
+        self.control.require_project_group(task['group_id'])
         await self._access(task['group_id'])
         if task.get('access_epoch',0) != self.folder_access.state(task['group_id'])[0]:
             raise Blocked('Task is paused after folder removal; a fresh request is required')
@@ -149,6 +152,7 @@ class Application:
             source = {'group_id':int(c['group_id']),'message_id':int(c['message_id']),'scope':c.get('scope','message')}
         if source['scope'] not in ('message','topic'):
             raise Blocked('Selection scope must be message or topic')
+        self.control.require_project_group(source['group_id'])
         await self._access(source['group_id'])
         return source
 
@@ -163,7 +167,10 @@ class Application:
         if len({m.message_id for m in context.messages}) != len(context.messages):
             raise Blocked('Telegram returned duplicate context identities')
         await self._access(group)
-        return context
+        messages = self.monitoring.task_messages(context.messages)
+        if not any(m.message_id == message for m in messages):
+            raise Blocked("Operational messages cannot be task instructions")
+        return replace(context, messages=messages)
 
     async def _page(self, identity, offset, page_size):
         saved = self._selection(identity)
@@ -243,6 +250,8 @@ class Application:
                 finally:
                     fcntl.flock(ownership,fcntl.LOCK_UN)
         except Exception as exc:
+            if action in ('configure','monitor_enable') and isinstance(exc, (OSError, asyncio.IncompleteReadError)):
+                return {'status':'blocked','reason':'Telegram access check unavailable','transient':True}
             return {'status':'blocked','reason':str(exc)}
 
     async def _send_generated(self, kind, group, *args, operation_key=None, document_sha256=None):
@@ -301,6 +310,7 @@ class Application:
         return task
 
     async def _project(self, group, choice_id=None, choice=None):
+        self.control.require_project_group(group)
         await self._access(group)
         metadata = await self.telegram.group_metadata(group)
         if metadata.group_id != group or not isinstance(metadata.name,str) or not metadata.name:
@@ -436,6 +446,7 @@ class Application:
             raise Blocked('Chat linking requires a Telegram topic')
         normalized = {'group_id':message.group_id,'topic_id':message.topic_id}
         if text.lower() == '#link':
+            self.monitoring.remember_control(message.group_id, message.message_id)
             return await self._link(normalized)
         self.db.execute('CREATE TABLE IF NOT EXISTS topic_choices (group_id INTEGER, topic_id INTEGER, choice_id TEXT, PRIMARY KEY(group_id,topic_id))')
         row = self.db.execute('SELECT choice_id FROM topic_choices WHERE group_id=? AND topic_id=?',(message.group_id,message.topic_id)).fetchone()
@@ -597,6 +608,8 @@ class Application:
 
     async def _handle(self, c):
         action = c['action']
+        if action == 'configure_control':
+            return await self.control.configure(c['group_id'])
         if action == 'configure':
             folder = int(c['folder_id'])
             await self.telegram.allowed_groups(folder)  # Validate stable identity before saving.
@@ -652,6 +665,7 @@ class Application:
             if row is None:
                 raise Blocked('Select a Telegram folder before searching')
             groups=sorted(await self.telegram.allowed_groups(int(row[0]))) if 'group_id' not in c else [int(c['group_id'])]
+            groups=[group for group in groups if not self.control.is_group(group)]
             messages=[]
             for group in groups:
                 await self._access(group)
@@ -684,7 +698,12 @@ class Application:
                 project = await self._project(source['group_id'])
                 if project.get('status') == 'project_choice':
                     return project
-                selected = await self._read(source['group_id'],source['message_id'])
+                if c.get('request_sequence') is not None:
+                    selected = await self.monitoring.read_trigger(source['group_id'],source['message_id'],c['source_topic_id'])
+                    if selected is None:
+                        return {'status':'cancelled'}
+                else:
+                    selected = await self._read(source['group_id'],source['message_id'])
                 if selected.topic_id is None:
                     raise Blocked('Project routing requires a Telegram topic')
                 row = self.db.execute('SELECT task_id FROM topic_tasks WHERE group_id=? AND topic_id=?',(source['group_id'],selected.topic_id)).fetchone()
