@@ -284,3 +284,31 @@ class RetryTests(unittest.IsolatedAsyncioTestCase):
         self.codex.account_identity.return_value = 'original-user'
         self.assertEqual((await self.dispatch())['run'], 2)
         self.assertEqual(len(self.starts), 2)
+
+    async def test_cancel_during_retry_interrupts_only_the_new_attempt(self):
+        from telegram_integration.contracts import TurnInterrupted
+
+        first = await self.dispatch()
+        original = (Path(first['folder']) / 'run-result-1.json').read_bytes()
+        calls = []
+
+        async def interrupt(chat, cwd, turn):
+            calls.append((chat, turn))
+
+        async def run(chat, cwd, prompt, **kwargs):
+            await kwargs['on_turn_accepted']('retry-turn')
+            await self.command(103, '#cancel')
+            await self.command(103, '#cancel')
+            raise TurnInterrupted('retry-turn')
+
+        self.codex.interrupt_turn = interrupt
+        self.codex.run = run
+        await self.command()
+        result = await self.dispatch()
+        self.assertEqual((result['run'], result['status']), (2, 'cancelled'))
+        self.assertEqual(calls, [(first['chat_id'], 'retry-turn')])
+        self.assertEqual((Path(first['folder']) / 'run-result-1.json').read_bytes(), original)
+        await self.restart()
+        await self.app.handle({'action': 'recover'})
+        self.assertEqual((await self.dispatch())['status'], 'idle')
+        self.assertEqual(sum('Interruption confirmed' in text for _, _, text, _ in self.sent), 1)

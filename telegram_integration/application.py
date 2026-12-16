@@ -9,7 +9,8 @@ import uuid
 from dataclasses import asdict, replace
 from pathlib import Path
 from .authorization import TELEGRAM_ERRORS, require_sign_in, CodexAuthorizationRequired
-from .contracts import Blocked, ChatBusy, StartRefused, CodexAdapter, TelegramAdapter, TaskInput
+from . import interruption
+from .contracts import TurnInterrupted, Blocked, ChatBusy, StartRefused, CodexAdapter, TelegramAdapter, TaskInput
 from .attachments import owned_directory, family, digest, validate_evidence, FAMILIES
 
 class Application:
@@ -56,6 +57,8 @@ class Application:
             row = self.db.execute("SELECT data FROM tasks WHERE id=?", (task["task_id"],)).fetchone()
             if row and "reference_sync" in (latest := json.loads(row[0])):
                 task["reference_sync"] = latest["reference_sync"]
+            if row and 'cancel_request' in latest and latest.get('run') == task.get('run'):
+                task.setdefault('cancel_request', latest['cancel_request'])
             self.folder_access.preserve_pause(task)
             self.db.execute('INSERT OR REPLACE INTO tasks VALUES (?, ?)', (task['task_id'], json.dumps(task)))
 
@@ -440,7 +443,7 @@ class Application:
             retained = [t for t in retained if t.get('chat_id') == selected['chat_id'] and t.get('group_id') == group and t.get('topic_id') == topic and t.get('project_id') == project['project_id'] and t.get('cwd') == project['cwd']]
             if retained:
                 task = retained[-1]
-                if task['status'] not in ('finished','linked'):
+                if task['status'] not in ('finished','linked','cancelled'):
                     raise Blocked('Inspect unfinished selected chat work before linking')
             else:
                 task_id = uuid.uuid4().hex
@@ -525,6 +528,7 @@ class Application:
     async def _finish_result(self, task, result, inputs):
         folder=Path(task['folder'])
         self._store_result(task,result)
+        await interruption.report(self, task)
         if task.get('project_id'):
             task['placement']=await self._placement(task)
         (folder/f"evidence-{task['run']}.json").write_text(json.dumps(task['input_evidence'],ensure_ascii=False))
@@ -750,7 +754,7 @@ class Application:
                     "SELECT 1 FROM trigger_requests WHERE group_id=? AND message_id=? "
                     "AND status IN ('pending','running','uncertain')",
                     (task['group_id'], task['message_id'])).fetchone()
-            if task['status'] not in ('finished','linked') and not can_continue and not paused_continuation:
+            if task['status'] not in ('finished','linked','cancelled') and not can_continue and not paused_continuation:
                 raise Blocked('Task is not finished; inspect its state before continuing or retrying')
             # Follow-ups may choose a new source only inside the same group.
             if 'group_id' in c and int(c['group_id']) != task['group_id']:
@@ -794,7 +798,7 @@ class Application:
         (folder/f"input-{task['run']}.txt").write_text(text)
         (folder/f"context-{task['run']}.json").write_text(json.dumps([asdict(item) for item in context.messages],ensure_ascii=False))
         # These fields describe only the current run. Earlier artifacts remain on disk.
-        for key in ('codex_create_intent','client_request_id','turn_id','input_evidence','result_status','explanation','document',
+        for key in ('cancel_request','codex_create_intent','client_request_id','turn_id','input_evidence','result_status','explanation','document',
                     'report_ids','blocker_report_id','report_blocker','document_sha256','snapshot_sha256','terminal_error',
                     'output_directory','result_files','artifacts','reporting_version'):
             task.pop(key,None)
@@ -879,14 +883,20 @@ class Application:
             task.update(status='blocked', reason=pause['reason'])
             self._save(task)
             return dict(task, service=service, sign_in=True)
+        except TurnInterrupted as exc:
+            await interruption.stopped(self, task, exc.turn_id)
         except ChatBusy:
             return task
         except Exception as exc:
             task.update(status='blocked', reason=str(exc))
+            self._save(task)
+            if task.get('cancel_request') and task.get('phase') == 'executing':
+                task['reason'] = 'Interruption uncertain. Inspect the original chat before retrying.'
+                task['cancel_request']['status'] = 'uncertain'
             if task.get('phase') != 'reporting':
                 try:
                     await self._task_access(task)
-                    task['blocker_report_id'] = await self._send_generated('text',task['group_id'], task['message_id'], 'Blocked: '+str(exc), task['topic_id'])
+                    task['blocker_report_id'] = await self._send_generated('text',task['group_id'], task['message_id'], 'Blocked: '+task['reason'], task['topic_id'])
                 except Exception as report_exc:
                     task['report_blocker'] = str(report_exc)
         self._save(task)

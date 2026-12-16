@@ -8,7 +8,7 @@ from dataclasses import asdict
 from copy import deepcopy
 
 from .authorization import API_KEY_MODE, CodexAuthorizationRequired
-from .contracts import Blocked, ChatBusy, StartRefused, RunResult, InputEvidence, TurnObservation, ResultArtifact
+from .contracts import InterruptRejected, TurnInterrupted, Blocked, ChatBusy, StartRefused, RunResult, InputEvidence, TurnObservation, ResultArtifact
 
 
 def _check_authorization(error):
@@ -108,7 +108,8 @@ class _Connection:
                     raise CodexAuthorizationRequired()
                 if method == 'turn/start':
                     raise Blocked('Codex rejected the start. Inspect the original chat before retrying.')
-                raise Blocked(f"Codex rejected {method}: {message['error'].get('message','unknown error')}")
+                error = InterruptRejected if method == 'turn/interrupt' else Blocked
+                raise error(f"Codex rejected {method}: {message['error'].get('message','unknown error')}")
             return message['result']
         except TimeoutError as exc:
             raise Blocked('Codex timed out; its external outcome needs inspection before retry.') from exc
@@ -126,7 +127,7 @@ class _Connection:
         if self.failure: raise self.failure
         status=self.turn_lifecycle.get(key)
         if status!='inProgress':
-            raise Blocked(f'Codex turn {turn_id} already {status or "unknown"}; interruption was not sent')
+            raise InterruptRejected(f'Codex turn {turn_id} already {status or "unknown"}; interruption was not sent')
 
     async def next_event(self):
         try:
@@ -369,8 +370,10 @@ Mention preserved excluded inputs in the explanation and Markdown result.
                     observed=await self._observe_on(connection,chat_id,turn_id)
                     if observed.result is not None: return observed.result
                     raise Blocked(observed.reason or 'Completed Codex output is unavailable; inspect the chat.')
-                if turn.get('status') in ('interrupted','failed'):
-                    _check_authorization(turn.get('error'))
+                if turn.get("status") == "interrupted":
+                    raise TurnInterrupted(turn_id)
+                if turn.get("status") == "failed":
+                    _check_authorization(turn.get("error"))
                     raise Blocked(f'Codex turn {turn_id} {turn["status"]}: {turn.get("error")}')
                 return await self._wait_result(connection,chat_id,turn_id)
             finally:
@@ -409,6 +412,8 @@ The integration separately sends your Markdown summary; do not list a duplicate 
                     final_text = item.get('text')
             if event.get('method') == 'turn/completed' and params.get('turn', {}).get('id') == turn_id:
                 turn = params['turn']
+                if turn.get("status") == "interrupted":
+                    raise TurnInterrupted(turn_id)
                 if turn.get('status') != 'completed':
                     _check_authorization(turn.get('error'))
                     raise Blocked(f'Codex turn {turn_id} {turn.get("status")}: {turn.get("error")}')
@@ -506,6 +511,6 @@ The integration separately sends your Markdown summary; do not list a duplicate 
     async def interrupt_turn(self, chat_id, cwd, turn_id):
         active=self._active.get(chat_id)
         if active is None or active[0]!=turn_id:
-            raise Blocked('No live owned Codex connection for this exact turn; cross-process interruption is unverified')
+            raise InterruptRejected('No live owned Codex connection for this exact turn; cross-process interruption is unverified')
         await active[1].wait_turn_ready(chat_id,turn_id)
         await active[1].request('turn/interrupt',{'threadId':chat_id,'turnId':turn_id})

@@ -7,7 +7,8 @@ import json
 from pathlib import Path
 from .attachments import digest, owned_directory
 from .authorization import check_telegram, check_codex
-from .contracts import Blocked, ChatBusy, RunResult, InputEvidence, TaskInput, ResultArtifact
+from . import interruption
+from .contracts import TurnInterrupted, Blocked, ChatBusy, RunResult, InputEvidence, TaskInput, ResultArtifact
 
 class Recovery:
     def __init__(self, app):
@@ -96,6 +97,8 @@ class Recovery:
         app=self.app; phase=task.get('phase')
         task.pop('owner_guidance',None)
         try:
+            await interruption.report(app, task)
+            if task.get('status') == 'cancelled': return task
             if phase=='complete' and task.get('status')=='finished': return task
             if task.get('status')=='paused': return await self.paused(task)
             await app._task_access(task)
@@ -143,8 +146,11 @@ class Recovery:
                     # Keep terminal output even when original validation blocks delivery.
                     app._store_result(task,observation.result)
                     await self.finish_observed(task,observation.result)
+                elif observation.status == 'interrupted' and task.get('cancel_request'):
+                    await interruption.stopped(app, task, observation.turn_id)
                 elif observation.status in ('interrupted','failed'):
                     task['phase']='terminal_'+observation.status
+                    await interruption.report(app, task)
                     raise Blocked(observation.reason or 'Known turn is '+observation.status+'; inspect retained progress before continuing')
                 else:
                     raise Blocked(observation.reason or 'Known turn is still running or cannot be observed; no new turn was started')
@@ -152,6 +158,8 @@ class Recovery:
                 raise Blocked('Input capture was interrupted; retain files and inspect incomplete inputs before retrying')
             else:
                 raise Blocked(task.get('reason') or 'Task has no automatically recoverable progress')
+        except TurnInterrupted as exc:
+            await interruption.stopped(app, task, exc.turn_id)
         except ChatBusy:
             return task
         except Exception as exc:

@@ -61,6 +61,7 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn('#help', text)
             self.assertIn('#codex ', text)
             self.assertIn('#link', text)
+            self.assertIn('interrupt', text.lower())
             self.assertNotIn('#steer', text)
             self.assertNotIn(str(self.root), text)
             self.assertFalse(worker.done())
