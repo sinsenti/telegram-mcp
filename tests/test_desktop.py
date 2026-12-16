@@ -142,3 +142,28 @@ class DesktopQueueTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(fresh['status'], 'finished', fresh)
         self.assertEqual(fresh['folder'], first['folder'])
         self.assertEqual(len((self.project/'starts').read_text().splitlines()), 2)
+
+    async def test_cancel_captured_wait_survives_recovery(self):
+        from datetime import datetime, timezone
+        self.use_server('competing')
+        first = await self.prepare()
+        self.assertEqual((await self.dispatch())['status'], 'busy')
+        original = self.telegram.message
+
+        async def message(group, identity):
+            if identity == 103:
+                return Message(group, identity, '#cancel', topic_id=2, reply_to_id=102)
+            return await original(group, identity)
+        self.telegram.message = message
+        await self.app.handle(dict(action='telegram_event', kind='new_message', group_id=10,
+                                   message_id=103, text='#cancel', account_id=77, sender_id=77,
+                                   created_at=datetime.now(timezone.utc).isoformat()))
+        self.use_server('idle')
+        await self.reopen()
+        await self.app.handle({'action': 'recover'})
+        self.assertEqual((await self.dispatch())['status'], 'idle')
+        task = await self.app.handle({'action': 'status', 'task_id': first['task_id']})
+        self.assertEqual(task['status'], 'cancelled')
+        await self.event(104)
+        self.assertEqual((await self.dispatch())['status'], 'finished')
+        self.assertEqual(len((self.project/'starts').read_text().splitlines()), 2)

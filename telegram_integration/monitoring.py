@@ -329,6 +329,29 @@ class Monitoring:
         for sequence,data in rows:
             await self.notify_blocker(sequence,json.loads(data))
 
+    def cancel_pending(self, sequence):
+        """Withdraw a queued request and release its exact captured run together."""
+        with self.app.db as db:
+            row = db.execute("""
+                UPDATE trigger_requests SET status='cancelled'
+                WHERE sequence=? AND status='pending'
+                RETURNING data
+            """, (sequence,)).fetchone()
+            if not row:
+                return False
+            request = json.loads(row[0])
+            if request.get('task_id'):
+                task = self.app._task(request['task_id'])
+                if (task.get('phase') == 'waiting_for_chat' and task.get('status') == 'busy'
+                        and task['message_id'] == request['message_id']
+                        and task['run'] == request.get('outcome', {}).get('run')):
+                    task.update(status='cancelled', reason='Withdrawn before Codex submission')
+                    request['outcome'] = task
+                    db.execute('UPDATE tasks SET data=? WHERE id=?', (json.dumps(task), task['task_id']))
+                    db.execute('UPDATE trigger_requests SET data=? WHERE sequence=?',
+                               (json.dumps(request), sequence))
+            return True
+
     async def read_trigger(self, group, message, expected_topic):
         try:
             trigger=await self.app._read(group,message)
@@ -368,7 +391,7 @@ class Monitoring:
             await self.notify_blocker(sequence,event)
             return event['outcome']
         if trigger is None:
-            with app.db: app.db.execute("UPDATE trigger_requests SET status='cancelled' WHERE sequence=? AND status='pending'",(sequence,))
+            self.cancel_pending(sequence)
             return {'status':'cancelled'}
         event['source_topic_id']=trigger.topic_id
         with app.db:
