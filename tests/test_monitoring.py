@@ -380,7 +380,7 @@ class MonitoringTests(unittest.IsolatedAsyncioTestCase):
     async def test_queue_reads_current_bounded_inputs_once_then_continues_same_chat_after_restart(self):
         from telegram_integration.contracts import Message, Context, RunResult
         from telegram_integration.application import Application
-        texts={100:'draft preparation',101:'#codex first',102:'#codex second',103:'future reply'}
+        texts={99:'draft preparation',101:'#codex first',102:'#codex second',103:'future reply'}
         bounds=[]; prompts=[]; started=asyncio.Event(); finish=asyncio.Event()
         async def message(group,identity): return Message(group,identity,texts[identity],topic_id=2)
         async def context(group,identity,scope,*,upper_bound=None):
@@ -391,11 +391,11 @@ class MonitoringTests(unittest.IsolatedAsyncioTestCase):
         self.telegram.message=message; self.telegram.context=context; self.codex.run=run
         await self.app.handle({'action':'monitor_enable'})
         await self.event(101); await self.event(102)
-        texts[100]='corrected before execution'
+        texts[99]='corrected before execution'
         worker=asyncio.create_task(self.app.handle({'action':'dispatch_pending'}))
         try:
             await asyncio.wait_for(started.wait(),1)
-            texts[100]='edited while first runs'
+            texts[99]='edited while first runs'
         finally:
             finish.set(); first=await worker
         self.assertEqual(first['status'],'finished',first)
