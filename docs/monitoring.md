@@ -48,17 +48,19 @@ available and signed in with the saved project registered. The window can be
 closed. Reopening Desktop should show the same chat. A Telegram follow-up keeps
 its task folder and uses a separate run.
 
-The oldest request waits when the CLI reports active work in its chat. The
-listener checks history and reads chat metadata again immediately before
-submission. These checks cannot guarantee exclusion across separate servers.
-If a competing start is rejected or the active CLI server disconnects, inspect
-the original chat and let recovery reconcile the saved identity before retrying.
-Closing the Desktop window alone does not establish that a turn stopped.
+Before starting, the listener checks history and chat metadata again.
+This check cannot guarantee atomic exclusion across separate servers.
+The oldest request waits if another process owns the chat. Desktop can
+keep that ownership even after its turn finishes. In the
+[Desktop test](reliability-acceptance.md#desktop-ui-and-queue-at-a92ecfc),
+opening the chat just to view it also blocked the listener. Switching to
+another chat did not immediately release it.
 
-Offline tests cover a separate stdio process, contention and server exit.
-[Live acceptance](https://github.com/sinsenti/telegram-mcp/issues/25) still needs
-to verify visibility of simultaneous Desktop turns, startup without Desktop,
-quitting idle and mid-turn, and reopening the same chat and continuing.
+If progress stays at `Waiting for chat`, check Desktop for active work.
+When it is safe to quit, fully quit Desktop and leave the listener running.
+The pending request can proceed on the next dispatch. Avoid resubmitting
+it. If the CLI disconnected after accepting work, inspect the original
+chat and let recovery reconcile the saved identity before retrying.
 
 ### Progress in the source topic
 

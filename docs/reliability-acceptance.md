@@ -1,8 +1,21 @@
 # Listener reliability acceptance
 
-[Issue #54](https://github.com/sinsenti/telegram-mcp/issues/54) remains open.
-The offline checks and limited live probes below cover different builds.
-The full listener checklist remains outstanding. **Steering is deferred.** The
+[Issue #54](https://github.com/sinsenti/telegram-mcp/issues/54) covers the
+manually started listener. The agreed verification round is complete.
+The observations below are chronological. Earlier gaps describe the
+build under test at that point. See the [Desktop guidance](monitoring.md#working-alongside-codex-desktop)
+and the [private control check](#private-control-notices-at-a92ecfc).
+
+- Suspend was simulated by agreement. No Ubuntu login test was performed.
+- Live sign-in expiry and folder revocation are deferred to
+  [#56](https://github.com/sinsenti/telegram-mcp/issues/56) and
+  [#57](https://github.com/sinsenti/telegram-mcp/issues/57).
+- The locked phone received zero alerts. Bot delivery is deferred to
+  [#55](https://github.com/sinsenti/telegram-mcp/issues/55).
+- Scripted offline completion verifies delivery after reconnect. It
+  does not establish that a remote model continues while offline.
+
+**Steering is deferred.** The
 [baseline](https://github.com/sinsenti/telegram-mcp/issues/25#issuecomment-7749836424)
 duplicated an instruction on replay. The listener does not advertise or
 dispatch `#steer`.
@@ -65,7 +78,10 @@ text and document sends only.
   `test_desktop` exercised loss **after** acceptance and competing starts
   with substitutes only. The later CLI probes below cover active server loss.
 
-## Coordinated live checklist
+## Original coordinated live checklist
+
+This is the original test plan. The observations below record which
+steps used live devices and which used controlled substitutes.
 
 Use an owner-approved window, isolated listener state, an authorized test
 account, disposable project, two test topics and an owner-only Codex Control
@@ -471,3 +487,53 @@ byte-verified file and one finished receipt. No manual restart or retry
 was needed. This covers prolonged host loss during scripted execution
 and pending delivery. Live model continuity and private control summary
 delivery were outside this run. The regular listener stayed stopped.
+
+### Desktop UI and queue at `a92ecfc`
+
+A new virtual display, session bus and disposable home started without
+Desktop. The CLI completed T1 and T2 on C1 against a loopback provider.
+The first launch of the actual Desktop application in that profile
+showed both turns. The test used neither a new Ubuntu login nor the
+owner's usual Desktop profile.
+
+After restarting the isolated display, a Desktop prompt started T3 on
+C1. A synthetic Telegram request R301 waited. Two dispatches, separated
+by application restart and recovery, reported busy with only one provider
+request in flight. Desktop displayed its answer. Six further dispatches
+over about 16 seconds still found an active writer, including after
+switching to a new chat. Fully quitting this test Desktop released C1.
+The next dispatch completed T4 using T3's answer in its input. The fake
+Telegram adapter recorded one readiness message, one result reply and one
+document. The provider saw two requests during this stage. Independent
+history showed four completed turns total. No task retry was needed.
+
+Reopening C1 in Desktop showed the queued result. Viewing alone again
+prevented a second client from resuming C1, despite all four turns being
+complete. After quitting the isolated Desktop, resume succeeded with no
+further turns. The owner's regular Desktop stayed open. A separate
+bundled-server versus standalone CLI trial also queued and released a
+synthetic request once. Both binaries reported version 0.177.4.
+
+### Private control notices at `a92ecfc`
+
+The owner approved a dedicated private group. The adapter verified the
+owner was its only member. The new group joined the selected folder
+alongside the original project forum. The regular configuration persisted
+the control designation. Its listener stayed stopped.
+
+An isolated application limited to the control group used live Telegram
+transport with controlled listener sessions. It sent one readiness notice.
+The first harness ended its session before the notification worker could
+finish. The second waited for dispatch on each connection. At an injected
+120 seconds there was no summary. After disconnecting the Telegram client
+and reconnecting for real, the harness supplied the measured 122.76 seconds
+to the listener. It sent one aggregate summary with zero missed, recovered
+and queued requests. Two further one-second cycles sent nothing. Readback
+matched both message IDs and texts. No task ran. A six-second Telegram
+rate limit delayed one membership check. No manual resend was needed.
+
+The notices confirm Telegram delivery only. The regular listener has its
+own readiness state and can announce the group on first activation.
+All 24 focused tests in `test_control_group`, `test_alerts` and
+`test_desktop` passed. No implementation code changed after the full
+405-test run.
