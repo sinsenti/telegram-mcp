@@ -51,6 +51,22 @@ class ControlGroupTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('#codex', dict(self.sent)[10])
         self.assertIn('#codex', dict(self.sent)[20])
 
+    async def test_control_help_only_advertises_operational_commands(self):
+        from telegram_integration.contracts import Message
+        await self.setup_control()
+        await self.app.handle(dict(action='monitor_enable'))
+
+        async def message(group, identity):
+            return Message(group, identity, '#help')
+
+        self.telegram.message = message
+        await self.app.handle(dict(action='telegram_event', group_id=10, message_id=102,
+                                   account_id=77, sender_id=77, text='#help', kind='new_message'))
+        self.assertEqual(len(self.sent), 2)
+        self.assertIn('#help', self.sent[-1][1])
+        self.assertNotIn('#codex', self.sent[-1][1])
+        self.assertNotIn('#link', self.sent[-1][1])
+
     async def test_reserved_group_cannot_route_link_or_run_tasks(self):
         await self.setup_control()
         await self.app.handle(dict(action='monitor_enable'))
