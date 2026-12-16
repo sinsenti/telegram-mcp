@@ -255,13 +255,13 @@ class MonitoringTests(unittest.IsolatedAsyncioTestCase):
         remote={}; lose=True
         async def send(group,source,text,topic,*,random_id=None):
             nonlocal lose
-            remote.setdefault(random_id,'201')
+            remote.setdefault(random_id, ('201' if not remote else '202', text))
             if lose:
                 self.assertEqual((await self.event(201))['status'],'held')
                 self.assertEqual((await self.event(102))['status'],'held')
                 lose=False
                 raise TimeoutError('remote success with lost ack')
-            return remote[random_id]
+            return remote[random_id][0]
         self.telegram.send_text=send
         await self.event(101)
         first=await self.app.handle({'action':'dispatch_pending'})
@@ -278,7 +278,10 @@ class MonitoringTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status['held_events'],[])
         self.assertEqual((await self.event(102))['status'],'duplicate')
         self.assertEqual((await self.event(201))['status'],'ignored')
-        self.assertEqual(len(remote),1)
+        self.assertEqual(len(remote), 2)
+        result_text, notice = [text for _, text in remote.values()]
+        self.assertEqual(result_text, 'Result quoting #codex')
+        self.assertIn('delivery is incomplete', notice)
         self.assertEqual(len(self.codex.runs),1)
 
     async def test_report_recovery_updates_only_current_blocked_request(self):

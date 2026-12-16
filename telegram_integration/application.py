@@ -41,6 +41,8 @@ class Application:
         self.catchup = Catchup(self)
         from .outgoing import Outgoing
         self.outgoing = Outgoing(self)
+        from .progress import Progress
+        self.progress = Progress(self)
 
     async def close(self):
         try:
@@ -211,6 +213,7 @@ class Application:
             if not self.monitor_lock.locked():
                 async with self.monitor_lock:
                     await self.monitoring.release_confirmed()
+            await self.progress.refresh()
 
     async def _command(self, command: dict) -> dict:
         """Manual commands, normalized listener events, and worker dispatch share this seam."""
@@ -247,7 +250,8 @@ class Application:
                             if action in ('task','followup','chat_command','link') and self.monitoring.requires_recovery():
                                 return {'status':'blocked','reason':'A previous automatic request requires recovery before manual execution'}
                             if action == 'dispatch_pending':
-                                return await self.monitoring.dispatch()
+                                async with self.progress.during_dispatch():
+                                    return await self.monitoring.dispatch()
                             return await self._handle(command)
                         finally:
                             await self.codex.aclose()
@@ -288,6 +292,7 @@ class Application:
                 raise Blocked('Completed report document changed; original payload is required')
 
     async def _deliver_reports(self, task):
+        await self.progress.refresh()
         await self._task_access(task)
         files=self._report_files(task)
         expected=1+len(files)
@@ -615,6 +620,7 @@ class Application:
             self._save(task)
             if hasattr(self,'folder_access'):
                 await self.folder_access.interrupt_if_revoked(task)
+                await self.progress.refresh()
         prompt=text+'\n\nReturn the result as Markdown in your final answer. Identify blockers explicitly.'
         try:
             return await self.codex.run(task['chat_id'],Path(task.get('cwd',task['folder'])),prompt,
@@ -779,7 +785,7 @@ class Application:
                 raise Blocked('Existing chat no longer belongs to the assigned project: '+placement['reason'])
             observed = placement['observations'][-1]
             if (observed.get('status') or {}).get('type') == 'active':
-                return {'status': 'busy', 'reason': 'Codex chat has active work'}
+                return {'status': 'busy', 'phase': 'waiting_for_chat', 'reason': 'Codex chat has active work'}
         context = await self._context(task,c.get('context_upper_bound'))
         if c.get('context_upper_bound') is not None and any(m.message_id>c['context_upper_bound'] for m in context.messages):
             raise Blocked('Telegram returned context beyond the request boundary')
@@ -896,7 +902,15 @@ class Application:
             if task.get('phase') != 'reporting':
                 try:
                     await self._task_access(task)
-                    task['blocker_report_id'] = await self._send_generated('text',task['group_id'], task['message_id'], 'Blocked: '+task['reason'], task['topic_id'])
+                    text = 'Blocked: ' + task['reason']
+                    if c.get('request_sequence') is not None and not task.get('cancel_request'):
+                        if task.get('phase') in ('creating_chat', 'executing'):
+                            text = ('Codex outcome uncertain. Check #status and inspect the original '
+                                    'chat before repeating any work.')
+                        elif task.get('result_status') != 'blocked':
+                            text = 'Codex request blocked. Check #status and inspect the saved task before retrying.'
+                    task['blocker_report_id'] = await self._send_generated(
+                        'text', task['group_id'], task['message_id'], text, task['topic_id'])
                 except Exception as report_exc:
                     task['report_blocker'] = str(report_exc)
         self._save(task)

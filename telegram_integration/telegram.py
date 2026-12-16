@@ -5,7 +5,7 @@ import mimetypes
 import secrets
 from urllib.parse import urlparse, parse_qs
 from dataclasses import replace
-from telethon import utils
+from telethon import errors, utils
 from telethon.tl import functions, types
 from .contracts import Blocked, MissingMessage, Context, Message, Attachment, GroupMetadata, FrozenDocument
 
@@ -360,13 +360,27 @@ class TelethonAdapter:
         if observer: observer(random_id,int(identity))
         return identity
 
-    async def send_text(self, group_id, message_id, text, topic_id, *, random_id=None):
+    async def send_progress(self, group_id, message_id, text, topic_id, *, random_id):
+        return await self.send_text(group_id, message_id, text, topic_id, random_id=random_id, silent=True)
+
+    async def edit_progress(self, group_id, message_id, text):
+        peer = await self._peer(group_id)
+        try:
+            await self.client(functions.messages.EditMessageRequest(
+                peer=peer, id=message_id, message=text, no_webpage=True))
+        except errors.MessageNotModifiedError:
+            pass  # The edit was already applied before a lost acknowledgment.
+        except (errors.MessageIdInvalidError, errors.MessageAuthorRequiredError,
+                errors.MessageEditTimeExpiredError) as error:
+            raise MissingMessage("Progress reply is no longer editable") from error
+
+    async def send_text(self, group_id, message_id, text, topic_id, *, random_id=None, silent=False):
         peer=await self._peer(group_id)
         # Explanation is intentionally short; result body goes into the Markdown file.
         if len(text)>4000:
             raise Blocked('Explanation is too long for Telegram; inspect local result')
         random_id=secrets.randbits(63) if random_id is None else random_id
-        result=await self.client(functions.messages.SendMessageRequest(peer=peer,message=text,
+        result=await self.client(functions.messages.SendMessageRequest(peer=peer,message=text,silent=silent,
             random_id=random_id,reply_to=None if message_id is None else types.InputReplyToMessage(message_id,top_msg_id=None if topic_id == 1 else topic_id)))
         return self._sent(result,random_id)
 

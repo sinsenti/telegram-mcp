@@ -57,3 +57,16 @@ Offline tests cover a separate stdio process, contention and server exit.
 [Live acceptance](https://github.com/sinsenti/telegram-mcp/issues/25) still needs
 to verify visibility of simultaneous Desktop turns, startup without Desktop,
 quitting idle and mid-turn, and reopening the same chat and continuing.
+
+### Progress in the source topic
+
+A monitored request gets one silent reply with its queue position. The listener
+edits that reply for verified stages and elapsed time from admission, including
+time in the queue. An interruption request is provisional until the exact turn
+is observed to stop. Answers, files and requests for attention arrive separately.
+
+A lost send acknowledgment leaves the receipt awaiting its original Telegram
+message ID. The listener never guesses an edit target or posts a replacement.
+Transient edit failures can recover on the next minute or reconnect. Removing
+the group retires its old receipts. Telegram phone notification behavior still
+requires a device check.
