@@ -13,6 +13,10 @@ from . import interruption
 from .contracts import TurnInterrupted, Blocked, ChatBusy, StartRefused, CodexAdapter, TelegramAdapter, TaskInput
 from .attachments import owned_directory, family, digest, validate_evidence, FAMILIES
 
+def binding_released(task):
+    return task['status'] in ('finished', 'linked', 'cancelled')
+
+
 class Application:
     def __init__(self, database: Path, workspace: Path, telegram: TelegramAdapter, codex: CodexAdapter, catalog=None):
         database.parent.mkdir(parents=True, exist_ok=True)
@@ -439,7 +443,7 @@ class Application:
             if (other_group,other_topic) != (group,topic) and self._task(task_id).get('chat_id') == selected['chat_id']:
                 raise Blocked('Selected chat already has another Telegram topic')
         previous = self._task(prior) if prior else None
-        if previous and previous['status'] not in ('finished','linked'):
+        if previous and not binding_released(previous):
             raise Blocked('Inspect unfinished topic work before linking another chat')
         if previous and previous['chat_id'] == selected['chat_id']:
             task = previous
@@ -448,7 +452,7 @@ class Application:
             retained = [t for t in retained if t.get('chat_id') == selected['chat_id'] and t.get('group_id') == group and t.get('topic_id') == topic and t.get('project_id') == project['project_id'] and t.get('cwd') == project['cwd']]
             if retained:
                 task = retained[-1]
-                if task['status'] not in ('finished','linked','cancelled'):
+                if not binding_released(task):
                     raise Blocked('Inspect unfinished selected chat work before linking')
             else:
                 task_id = uuid.uuid4().hex
@@ -770,7 +774,7 @@ class Application:
                     "SELECT 1 FROM trigger_requests WHERE group_id=? AND message_id=? "
                     "AND status IN ('pending','running','uncertain')",
                     (task['group_id'], task['message_id'])).fetchone()
-            if task['status'] not in ('finished','linked','cancelled') and not can_continue and not paused_continuation:
+            if not binding_released(task) and not can_continue and not paused_continuation:
                 raise Blocked('Task is not finished; inspect its state before continuing or retrying')
             # Follow-ups may choose a new source only inside the same group.
             if 'group_id' in c and int(c['group_id']) != task['group_id']:
