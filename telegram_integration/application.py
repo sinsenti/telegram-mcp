@@ -309,7 +309,7 @@ class Application:
         task.update(await self._maintain_reference(task))
         return task
 
-    async def _project(self, group, choice_id=None, choice=None, *, describe=False, inspect_only=False):
+    async def _project(self, group, choice_id=None, choice=None, *, interactive=False, inspect_only=False):
         self.control.require_project_group(group)
         await self._access(group)
         metadata = await self.telegram.group_metadata(group)
@@ -349,7 +349,7 @@ class Application:
                 saved = {'project_id':matches[0].id,'cwd':str(matches[0].roots[0])}
         if saved is None:
             candidates = [p for p in projects if len(p.roots)==1]
-            if describe:
+            if interactive:
                 candidates = [p for p in candidates if p.name == metadata.name] or candidates
             choices = [{'project_id':p.id,'name':p.name,'cwd':str(p.roots[0])} for p in candidates]
             identity = self._remember({'kind':'project','group_id':group,'projects':choices,'prior':json.loads(row[0]) if row else None})
@@ -361,7 +361,7 @@ class Application:
             raise Blocked('Selected project working directory is unavailable')
         with self.db:
             self.db.execute('INSERT OR REPLACE INTO group_projects VALUES (?,?)',(group,json.dumps(saved)))
-        if describe:
+        if interactive:
             return dict(saved, status='assigned', name=matches[0].name)
         return saved
 
@@ -392,9 +392,11 @@ class Application:
     async def _link(self, c):
         group, topic = int(c['group_id']), int(c['topic_id'])
         await self._access(group)
-        project = await self._project(group)
+        project = await self._project(group, interactive=c.get('interactive', False))
         if project.get('status') == 'project_choice':
             return project
+        project.pop('status', None)
+        project.pop('name', None)
         chats = await self._chat_choices(project)
         await self._access(group)
         binding = self.db.execute('SELECT task_id FROM topic_tasks WHERE group_id=? AND topic_id=?',(group,topic)).fetchone()
@@ -607,7 +609,7 @@ class Application:
                 self.db.execute("INSERT OR REPLACE INTO settings VALUES ('folder', ?)", (str(folder),))
             return {'status':'configured', 'folder_id':folder}
         if action == 'project':
-            return await self._project(int(c['group_id']),c.get('choice_id'),c.get('choice'),describe=c.get('describe',False))
+            return await self._project(int(c['group_id']),c.get('choice_id'),c.get('choice'),interactive=c.get('interactive',False))
         if action == 'link':
             return await self._link(c)
         if action == 'chat_command':

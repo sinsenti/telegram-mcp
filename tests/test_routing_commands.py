@@ -209,3 +209,46 @@ class RoutingCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('1. help', self.sent[-1][2])
         await self.event(301, '1', reply=202, kind='history_message')
         self.assertEqual((await self.event(302, '#project'))['status'], 'project_choice')
+
+    async def test_link_checks_project_scope_and_numbers_cannot_predate_prompt(self):
+        self.catalog.projects += (CodexProject('other', 'help', (self.root,)),
+                                   CodexProject('private', 'Private project', (self.project,)))
+        await self.event(101, '#link')
+        self.assertNotIn('Private project', self.sent[-1][2])
+        self.assertNotEqual((await self.event(102, '1', reply=202))['status'], 'assigned')
+        chosen = await self.event(301, '1', reply=202)
+        self.assertEqual(chosen['status'], 'assigned')
+        self.assertIn('#link', self.sent[-1][2])
+
+    async def test_revocation_during_catalog_read_leaves_no_assignment_or_pending_send(self):
+        self.telegram.name = 'missing'
+        await self.event(101, '#project')
+        groups = {10}
+
+        async def allowed(folder):
+            return groups.copy()
+
+        def revoke_during_refresh():
+            groups.clear()
+            return self.catalog.projects
+
+        self.telegram.allowed_groups = allowed
+        refresh = self.catalog.refresh
+        self.catalog.refresh = revoke_during_refresh
+        await self.event(301, '1', reply=202)
+        self.catalog.refresh = refresh
+        groups.add(10)
+        await self.app.handle({'action': 'monitor_refresh'})
+        result = await self.event(302, '#project')
+        self.assertEqual(result['status'], 'project_choice', result)
+
+    async def test_long_lists_fit_telegram_and_bind_each_reply_to_presented_choices(self):
+        self.chats = [dict(self.chats[0], chat_id=str(i), title=f"Chat {i} " + 'work ' * 20)
+                      for i in range(1, 81)]
+        await self.event(101, '#link')
+        pages = [text for _, reply, text, _ in self.sent if reply == 101]
+        self.assertTrue(all(len(page.encode('utf-16-le')) <= 8192 for page in pages))
+        self.assertIn('80. Chat 80', pages[-1])
+        self.assertNotEqual((await self.event(301, '80', reply=202))['status'], 'linked')
+        result = await self.event(302, '80', reply=200 + len(self.sent))
+        self.assertEqual(result['chat_id'], '80')
