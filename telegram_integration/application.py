@@ -8,6 +8,7 @@ import stat
 import uuid
 from dataclasses import asdict, replace
 from pathlib import Path
+from .reconnection import TELEGRAM_TRANSIENT
 from .authorization import TELEGRAM_ERRORS, require_sign_in, CodexAuthorizationRequired
 from . import interruption
 from .contracts import TurnInterrupted, Blocked, ChatBusy, StartRefused, CodexAdapter, TelegramAdapter, TaskInput
@@ -267,7 +268,7 @@ class Application:
                 pause['status'] = 'blocked'
             return pause
         except Exception as exc:
-            if action in ('configure','monitor_enable') and isinstance(exc, (OSError, asyncio.IncompleteReadError)):
+            if action in ('configure','monitor_enable') and isinstance(exc, TELEGRAM_TRANSIENT):
                 return {'status':'blocked','reason':'Telegram access check unavailable','transient':True}
             return {'status':'blocked','reason':str(exc)}
 

@@ -3,6 +3,7 @@ from contextlib import nullcontext
 from enum import StrEnum
 import json
 import re
+from .reconnection import TELEGRAM_TRANSIENT
 from .authorization import check_codex, check_telegram, TELEGRAM_ERRORS, sign_in_required, renewed, TelegramAuthorizationRequired
 from .routing_commands import RoutingCommands
 from . import commands, request_actions
@@ -393,7 +394,7 @@ class Monitoring:
             trigger=await self.read_trigger(group,message,event.get('source_topic_id',event.get('topic_id')))
         except TELEGRAM_ERRORS:
             raise
-        except OSError:
+        except TELEGRAM_TRANSIENT:
             return {'status':'pending','reason':'Telegram read unavailable. Retrying the original request.'}
         except Exception as error:
             event['outcome']={'status':'blocked','reason':str(error)}
@@ -422,7 +423,7 @@ class Monitoring:
                 outcome = await Recovery(app).one(task)
             else:
                 outcome=await app._handle(dict(action='task',group_id=group,message_id=message,scope='topic',destination='project',context_upper_bound=message,request_sequence=sequence,source_topic_id=trigger.topic_id))
-        except (ConnectionError, TimeoutError, *TELEGRAM_ERRORS) as error:
+        except (*TELEGRAM_TRANSIENT, *TELEGRAM_ERRORS) as error:
             # Only an unbound claim precedes every external task effect.
             with app.db:
                 released=app.db.execute(

@@ -620,3 +620,22 @@ asyncio.run(main())
         self.telegram.context=context
         self.assertEqual((await self.app.handle({'action':'dispatch_pending'}))['status'],'blocked')
         self.assertEqual(self.codex.runs,[])
+
+    async def test_server_errors_before_and_after_claim_retry_the_same_request(self):
+        from telethon.errors import ServerError, TimedOutError
+        from telegram_integration.contracts import Message
+        await self.app.handle({'action': 'monitor_enable'})
+        await self.event(101)
+        faults = iter([ServerError(None, 'unavailable'), None, TimedOutError(None, 'timeout')])
+
+        async def message(group, identity):
+            failure = next(faults, None)
+            if failure:
+                raise failure
+            return Message(group, identity, '#codex first', topic_id=2)
+
+        self.telegram.message = message
+        for expected in ['pending', 'pending', 'finished']:
+            outcome = await self.app.handle({'action': 'dispatch_pending'})
+            self.assertEqual(outcome['status'], expected, outcome)
+        self.assertEqual(len(self.codex.runs), 1)

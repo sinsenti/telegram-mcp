@@ -1,13 +1,11 @@
 """Stable owner checks for queued work. Keep account identifiers out of reports."""
 import hashlib
 
-from telethon import errors
 
 from .contracts import Blocked
-from .reconnection import TELEGRAM_HELP, TelegramAuthorizationRequired
+from .reconnection import TELEGRAM_ERRORS, TELEGRAM_HELP, TelegramAuthorizationRequired
 
 
-TELEGRAM_ERRORS = (errors.UnauthorizedError, errors.AuthKeyDuplicatedError, TelegramAuthorizationRequired)
 CODEX_HELP = 'Run codex login with the original account to resume queued work.'
 API_KEY_MODE = 'apiKey'
 UNVERIFIED_HELP = ('Codex cannot verify the original API-key account after sign-out. '
