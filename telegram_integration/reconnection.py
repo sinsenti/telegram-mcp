@@ -36,21 +36,26 @@ class TelegramConnection:
         self._delay = 1
         self._outage_start = None
 
-    async def run(self, serve):
+    async def run(self, serve, health):
+        health.connection(False)
         while True:
             self._wake.clear()
             client = self.client_factory()
             try:
                 await client.connect()
-                if not await client.is_user_authorized():
+                authorized = await client.is_user_authorized()
+                health.connection(True, authorized)
+                if not authorized:
                     raise TelegramAuthorizationRequired('Connect the Telegram account interactively before starting the listener')
                 await serve(client)
             except (errors.UnauthorizedError, errors.AuthKeyNotFound) as exc:
+                health.connection(False, False)
                 raise TelegramAuthorizationRequired('Connect the Telegram account interactively before starting the listener') from exc
             except (OSError, asyncio.IncompleteReadError, errors.ServerError, errors.TimedOutError):
                 pass
             finally:
                 await client.disconnect()
+            health.connection(False)
             if self._outage_start is None:
                 self._outage_start = self.clock()
             await self.wait(self._delay)
