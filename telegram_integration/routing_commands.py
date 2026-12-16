@@ -104,6 +104,8 @@ class RoutingCommands:
                 self.prompts[scope] = pages
                 return outcome
             text = f'No eligible Codex {noun}s are available.'
+            if noun == 'project':
+                text = 'No matching project. Assign it locally or match the group name and send #project again.'
         elif status == 'busy':
             text = f"Execution is active. Send #{command['action']} again when it finishes."
         else:

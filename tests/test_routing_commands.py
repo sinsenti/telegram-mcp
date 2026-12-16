@@ -111,7 +111,7 @@ class RoutingCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.sent), 2)
 
     async def test_changed_root_and_removed_project_require_fresh_choices(self):
-        self.telegram.name = 'unknown'
+        self.catalog.projects += (CodexProject('other', 'help', (self.root,)),)
         original = self.catalog.projects
         for index, changed in enumerate(((CodexProject('server-help', 'help', (self.root,)),), ())):
             self.catalog.projects = original
@@ -126,8 +126,7 @@ class RoutingCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.event(105, '#project'))['status'], 'project_choice')
 
     async def test_other_topic_project_selection_cannot_redirect_bound_group(self):
-        self.telegram.name = 'unknown'
-        self.catalog.projects += (CodexProject('other', 'Another', (self.root,)),)
+        self.catalog.projects += (CodexProject('other', 'help', (self.root,)),)
         await self.event(101, '#project')
         await self.event(102, '#project', topic=4)
         await self.event(301, '1', reply=202)
@@ -206,7 +205,8 @@ class RoutingCommandTests(unittest.IsolatedAsyncioTestCase):
 
         self.telegram.history_page = page
         await self.app.handle({'action': 'monitor_catch_up'})
-        self.assertIn('1. help', self.sent[-1][2])
+        self.assertNotIn('1. help', self.sent[-1][2])
+        self.assertIn('locally', self.sent[-1][2])
         await self.event(301, '1', reply=202, kind='history_message')
         self.assertEqual((await self.event(302, '#project'))['status'], 'project_choice')
 
@@ -221,7 +221,7 @@ class RoutingCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('#link', self.sent[-1][2])
 
     async def test_revocation_during_catalog_read_leaves_no_assignment_or_pending_send(self):
-        self.telegram.name = 'missing'
+        self.catalog.projects += (CodexProject('other', 'help', (self.root,)),)
         await self.event(101, '#project')
         groups = {10}
 

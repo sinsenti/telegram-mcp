@@ -299,18 +299,12 @@ class Monitoring:
         """Persist the source-specific outcome before its journaled Telegram effect."""
         app=self.app
         outcome=event['outcome']
-        text='Codex request blocked: '+str(outcome.get('reason','More information is required'))[:1400]
+        text = 'Codex request blocked. Check the original message and project locally before posting a fresh #codex request.'
         if outcome.get('phase') == 'reporting':
             text = ('Codex finished, but delivery is incomplete. Check #status and reconcile '
                     'the saved result before starting any new work.')
         elif outcome.get('status')=='project_choice':
-            choices=outcome.get('choices',[])
-            text+='\n'+ '\n'.join(f"{item['choice']}. {item['name']}"[:160] for item in choices[:10])
-            text+=f"\nSelect a project with the integration's project command: choice_id={outcome['choice_id']}, choice=<number>, group_id={event['group_id']}. Then post a fresh #codex request."
-            if len(choices)>10:
-                text+='\nMore projects are available in the returned project choices.'
-        else:
-            text+='\nResolve this blocker, then post a fresh #codex request.'
+            text = 'Choose a matching project with #project or assign it locally. Then post a fresh #codex request.'
         event['blocker_notification']={'operation_key':f'request:{sequence}:blocker','status':'pending'}
         with app.db:
             app.db.execute('UPDATE trigger_requests SET data=? WHERE sequence=?',(json.dumps(event),sequence))

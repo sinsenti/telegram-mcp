@@ -368,7 +368,7 @@ class Application:
         if saved is None:
             candidates = [p for p in projects if len(p.roots)==1]
             if interactive:
-                candidates = [p for p in candidates if p.name == metadata.name] or candidates
+                candidates = [p for p in candidates if p.name == metadata.name]
             choices = [{'project_id':p.id,'name':p.name,'cwd':str(p.roots[0])} for p in candidates]
             identity = self._remember({'kind':'project','group_id':group,'projects':choices,'prior':json.loads(row[0]) if row else None})
             return {'status':'project_choice','group_id':group,'choice_id':identity,
