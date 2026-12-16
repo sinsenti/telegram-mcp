@@ -185,3 +185,31 @@ adapter reported `unknown`. A competing start returned `ChatBusy`.
 The writer error wording and interruption timing fields may vary by CLI
 version. Recheck both on upgrade. Desktop and Telegram acceptance remain
 open under #54.
+
+## Two-topic Telegram check at `f02bc04`
+
+The regular listener and supervisor stayed stopped. An isolated application
+used temporary SQLite state, two new topics in a verified owner-only forum,
+real Telegram messages and a scripted Codex adapter. The harness read back
+the test inputs and passed them to the normal event handler. It routed
+readiness into topic A and disabled topic renaming and pinning. This run
+did not test automatic event pickup or execute a model.
+
+- **A, request R1 and turn T1.** Delivering the same observation twice
+  produced one admission, one duplicate and one scripted turn. One silent
+  receipt was edited six times, including commentary, an elapsed update at
+  66 seconds, delivery and completion at 76 seconds. One separate text
+  reply and one Markdown document both referenced R1. The downloaded file
+  matched the original bytes.
+- **B, two commands during T1.** Topic status showed no work in B.
+  The global queue command returned private control group guidance without
+  cross-project details. Neither command started a turn.
+- **B, two simulated notices.** The harness sent separate failure and
+  attention examples through the Telegram adapter. These exercised delivery
+  only. Telegram returned both notices and both result messages as non-silent.
+  Phone alerts remain unverified pending device observation.
+
+The harness edited its three test inputs to remove command markers and
+verified that none remained active. A three-second Telegram rate limit
+during the subsequent privacy check delayed readback. A later read verified
+both topics without resending anything. No queue intervention was needed.
