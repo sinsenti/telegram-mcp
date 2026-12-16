@@ -127,6 +127,12 @@ class CodexAppServer:
         self._pending = {}
         self._active = {}
 
+    @property
+    def active_turn(self):
+        """Only live, accepted turns owned by this adapter count as activity."""
+        return any(not connection.failure and connection.process.returncode is None
+                   for _, connection in self._active.values())
+
     async def aclose(self):
         """Release owned servers, including chats not yet given their first turn."""
         pending, self._pending = self._pending, {}
