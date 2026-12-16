@@ -169,6 +169,9 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
         await self.app.handle(self.event(101, '#help'))
         for identity in (102, 203):
             self.assertEqual((await self.app.handle(self.event(identity, '#codex task')))['status'], 'held')
+        from telegram_integration.health import read_health
+        (self.root/'state.sqlite').symlink_to(self.root/'db')
+        self.assertEqual(read_health(self.root)['recovery_blockers'], {'send': 1, 'held': 2})
         await self.app.close()
         self.app = Application(self.root/'db', self.root/'tasks', self.telegram,
                                self.codex, catalog=self.catalog)
