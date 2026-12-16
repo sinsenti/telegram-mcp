@@ -17,6 +17,7 @@ HELP = """#help — Show these examples.
 #status — Show work in this topic.
 #queue — List outstanding requests in this group.
 #codex Write a greeting — Queue work in this topic.
+#project — Show or select this group’s Codex project.
 #cancel — Cancel a queued request here, or reply to a request with #cancel.
 #link — Choose an existing Codex chat for this topic."""
 
@@ -24,7 +25,7 @@ HELP = """#help — Show these examples.
 def command_name(text):
     """Match the first whole token, leaving mentions and ordinary hashtags alone."""
     token = text.split(maxsplit=1)
-    if token and token[0].lower() in READ_ONLY | REQUEST_ACTIONS | {'#link'}:
+    if token and token[0].lower() in READ_ONLY | REQUEST_ACTIONS | {'#link', '#project'}:
         return token[0].lower()
     return None
 

@@ -58,7 +58,7 @@ class LinkingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result['status'],'blocked')
         self.assertEqual(self.codex.runs,[])
 
-    async def test_only_actual_explicit_command_lists_and_number_selects(self):
+    async def test_manual_chat_command_lists_but_unrelated_number_never_selects(self):
         from telegram_integration.contracts import Message
         async def message(group,identity):
             return Message(group,identity,{3:'#link',4:'1',5:'ordinary #link context'}[identity],topic_id=2)
@@ -70,7 +70,7 @@ class LinkingTests(unittest.IsolatedAsyncioTestCase):
         spoof=await self.app.handle(dict(action='chat_command',group_id=10,message_id=5,text='1'))
         self.assertEqual(spoof['status'],'blocked')
         linked=await self.app.handle(dict(action='chat_command',group_id=10,message_id=4,text='1',topic_id=99))
-        self.assertEqual((linked['status'],linked['topic_id']),('linked',2))
+        self.assertEqual(linked['status'],'ignored')
 
     async def test_same_chat_cannot_be_bound_to_two_topics(self):
         choices=await self.link()

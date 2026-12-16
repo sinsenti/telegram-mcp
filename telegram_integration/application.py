@@ -309,7 +309,7 @@ class Application:
         task.update(await self._maintain_reference(task))
         return task
 
-    async def _project(self, group, choice_id=None, choice=None):
+    async def _project(self, group, choice_id=None, choice=None, *, interactive=False, inspect_only=False):
         self.control.require_project_group(group)
         await self._access(group)
         metadata = await self.telegram.group_metadata(group)
@@ -319,8 +319,15 @@ class Application:
         if self.catalog is None:
             raise Blocked('A refreshable Codex project catalog is required')
         projects = await asyncio.to_thread(self.catalog.refresh)
+        await self._access(group)
         row = self.db.execute('SELECT data FROM group_projects WHERE id=?',(group,)).fetchone()
         saved = json.loads(row[0]) if row else None
+        if inspect_only:
+            if saved:
+                for project in projects:
+                    if project.id == saved['project_id'] and project.roots == (Path(saved['cwd']),):
+                        return {'status': 'assigned', 'name': project.name}
+            return {'status': 'busy'}
         if choice_id is not None:
             selection = self._selection(choice_id)
             if selection['kind'] != 'project' or selection['group_id'] != group or type(choice) is not int or not 1 <= choice <= len(selection['projects']):
@@ -329,6 +336,8 @@ class Application:
             matches = [p for p in projects if p.id == selected['project_id']]
             if len(matches) != 1 or [str(r) for r in matches[0].roots] != [selected['cwd']]:
                 raise Blocked('Project choice changed or disappeared; refresh choices')
+            if selection.get('prior') != saved:
+                raise Blocked('Group assignment changed; refresh project choices')
             saved = selected
         elif saved:
             matches = [p for p in projects if p.id == saved['project_id']]
@@ -339,8 +348,11 @@ class Application:
             if len(matches) == 1 and len(matches[0].roots) == 1:
                 saved = {'project_id':matches[0].id,'cwd':str(matches[0].roots[0])}
         if saved is None:
-            choices = [{'project_id':p.id,'name':p.name,'cwd':str(p.roots[0])} for p in projects if len(p.roots)==1]
-            identity = self._remember({'kind':'project','group_id':group,'projects':choices})
+            candidates = [p for p in projects if len(p.roots)==1]
+            if interactive:
+                candidates = [p for p in candidates if p.name == metadata.name] or candidates
+            choices = [{'project_id':p.id,'name':p.name,'cwd':str(p.roots[0])} for p in candidates]
+            identity = self._remember({'kind':'project','group_id':group,'projects':choices,'prior':json.loads(row[0]) if row else None})
             return {'status':'project_choice','group_id':group,'choice_id':identity,
                     'reason':'Choose an existing project: group name has no unique destination',
                     'choices':[dict(p,choice=i+1) for i,p in enumerate(choices)]}
@@ -349,6 +361,8 @@ class Application:
             raise Blocked('Selected project working directory is unavailable')
         with self.db:
             self.db.execute('INSERT OR REPLACE INTO group_projects VALUES (?,?)',(group,json.dumps(saved)))
+        if interactive:
+            return dict(saved, status='assigned', name=matches[0].name)
         return saved
 
     async def _chat_choices(self, project):
@@ -378,13 +392,17 @@ class Application:
     async def _link(self, c):
         group, topic = int(c['group_id']), int(c['topic_id'])
         await self._access(group)
-        project = await self._project(group)
+        project = await self._project(group, interactive=c.get('interactive', False))
         if project.get('status') == 'project_choice':
             return project
+        project.pop('status', None)
+        project.pop('name', None)
         chats = await self._chat_choices(project)
         await self._access(group)
+        binding = self.db.execute('SELECT task_id FROM topic_tasks WHERE group_id=? AND topic_id=?',(group,topic)).fetchone()
+        prior = binding[0] if binding else None
         if 'choice_id' not in c:
-            identity = self._remember({'kind':'chat','group_id':group,'topic_id':topic,
+            identity = self._remember({'kind':'chat','prior':prior,'group_id':group,'topic_id':topic,
                                        'project':project,'chats':chats})
             with self.db:
                 self.db.execute('CREATE TABLE IF NOT EXISTS topic_choices (group_id INTEGER, topic_id INTEGER, choice_id TEXT, PRIMARY KEY(group_id,topic_id))')
@@ -394,7 +412,7 @@ class Application:
         saved = self._selection(c['choice_id'])
         choice = c.get('choice')
         if (saved.get('kind') != 'chat' or saved['group_id'] != group or saved['topic_id'] != topic
-                or saved['project'] != project or type(choice) is not int or not 1 <= choice <= len(saved['chats'])):
+                or saved.get('prior') != prior or saved['project'] != project or type(choice) is not int or not 1 <= choice <= len(saved['chats'])):
             raise Blocked('Choose a valid presented chat for this project and topic')
         pending = self.db.execute('SELECT choice_id FROM topic_choices WHERE group_id=? AND topic_id=?',(group,topic)).fetchone()
         if not pending or pending[0] != c['choice_id']:
@@ -406,8 +424,7 @@ class Application:
         for other_group, other_topic, task_id in self.db.execute('SELECT group_id,topic_id,task_id FROM topic_tasks'):
             if (other_group,other_topic) != (group,topic) and self._task(task_id).get('chat_id') == selected['chat_id']:
                 raise Blocked('Selected chat already has another Telegram topic')
-        row = self.db.execute('SELECT task_id FROM topic_tasks WHERE group_id=? AND topic_id=?',(group,topic)).fetchone()
-        previous = self._task(row[0]) if row else None
+        previous = self._task(prior) if prior else None
         if previous and previous['status'] not in ('finished','linked'):
             raise Blocked('Inspect unfinished topic work before linking another chat')
         if previous and previous['chat_id'] == selected['chat_id']:
@@ -448,11 +465,9 @@ class Application:
         if text.lower() == '#link':
             self.monitoring.remember_control(message.group_id, message.message_id)
             return await self._link(normalized)
-        self.db.execute('CREATE TABLE IF NOT EXISTS topic_choices (group_id INTEGER, topic_id INTEGER, choice_id TEXT, PRIMARY KEY(group_id,topic_id))')
-        row = self.db.execute('SELECT choice_id FROM topic_choices WHERE group_id=? AND topic_id=?',(message.group_id,message.topic_id)).fetchone()
-        if not row:
-            return {'status':'ignored'}
-        return await self._link(dict(normalized,choice_id=row[0],choice=int(text)))
+        # Only monitoring can establish owner eligibility and bind a reply
+        # to a sent prompt. Manual callers select via link + choice_id.
+        return {'status':'ignored'}
 
     def _validate_topic_binding(self, task):
         if not task.get('project_id'):
@@ -617,7 +632,7 @@ class Application:
                 self.db.execute("INSERT OR REPLACE INTO settings VALUES ('folder', ?)", (str(folder),))
             return {'status':'configured', 'folder_id':folder}
         if action == 'project':
-            return await self._project(int(c['group_id']),c.get('choice_id'),c.get('choice'))
+            return await self._project(int(c['group_id']),c.get('choice_id'),c.get('choice'),interactive=c.get('interactive',False))
         if action == 'link':
             return await self._link(c)
         if action == 'chat_command':
