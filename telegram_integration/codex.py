@@ -419,7 +419,7 @@ The integration separately sends your Markdown summary; do not list a duplicate 
                     text = item.get('text')
                     if isinstance(text, str) and text.strip():
                         try:
-                            await on_commentary(turn_id, text.strip())
+                            await on_commentary(turn_id, text)
                         except Exception:
                             # A preview failure cannot change the turn outcome.
                             pass

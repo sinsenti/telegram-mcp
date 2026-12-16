@@ -19,7 +19,8 @@ def binding_released(task):
 
 
 class Application:
-    def __init__(self, database: Path, workspace: Path, telegram: TelegramAdapter, codex: CodexAdapter, catalog=None):
+    def __init__(self, database: Path, workspace: Path, telegram: TelegramAdapter, codex: CodexAdapter, catalog=None, *, live_preview=True):
+        self.live_preview = live_preview
         database.parent.mkdir(parents=True, exist_ok=True)
         self.execution_path = database.resolve().with_name(database.resolve().name+'.execution.lock')
         self.db = sqlite3.connect(database)
@@ -645,9 +646,10 @@ class Application:
             if request_id and task.get('turn_id') == turn_id:
                 await self.progress.commentary(request_id, turn_id, update)
 
-        if hasattr(self.telegram, 'send_progress'):
-            route['on_commentary'] = commentary
         prompt=text+'\n\nReturn the result as Markdown in your final answer. Identify blockers explicitly.'
+        if (self.live_preview and task.get('project_id') and task.get('topic_id')
+                and hasattr(self.telegram, 'send_progress')):
+            route['on_commentary'] = commentary
         try:
             return await self.codex.run(task['chat_id'],Path(task.get('cwd',task['folder'])),prompt,
                 inputs=inputs,client_request_id=task['client_request_id'],on_turn_accepted=accepted,output_directory=output_directory,**route)

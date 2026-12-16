@@ -155,8 +155,11 @@ def attempt_identity(task):
     )}
 
 
+TELEGRAM_TEXT_BYTES = 8000  # 4,000 UTF-16 code units, with headroom.
+
+
 def fits_telegram(text):
-    return len(text.encode('utf-16-le')) <= 8000
+    return len(text.encode('utf-16-le')) <= TELEGRAM_TEXT_BYTES
 
 
 def numbered_pages(heading, labels):
