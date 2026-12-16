@@ -48,6 +48,7 @@ class _Connection:
         self.turn_lifecycle = {}
         self.turn_waiters = {}
         self.reviewer = None
+        self.created_project = None
         self.accepted = asyncio.Event()
         self.reviews_by_request = {}
         self.open_reviews = set()
@@ -346,7 +347,14 @@ class CodexAppServer:
             if project_id is not None:
                 params['projectId'] = project_id
             result = await connection.request('thread/start', params)
-            chat_id = result['thread']['id']
+            thread = result['thread']
+            chat_id = thread['id']
+            if project_id is not None:
+                if (thread.get('projectId') not in (None, project_id)
+                        or thread.get('cwd') not in (None, str(cwd))):
+                    raise Blocked('Codex created a chat outside the requested project or working directory.')
+                if thread.get('projectId') == project_id and thread.get('cwd') == str(cwd):
+                    connection.created_project = (chat_id, str(cwd), project_id)
             if chat_id in self._pending or chat_id in self._running:
                 raise Blocked('Codex returned a chat already owned by another operation.')
             self._pending[chat_id] = (self._execution.get(), context, connection)
@@ -486,8 +494,16 @@ Mention preserved excluded inputs in the explanation and Markdown result.
             thread = metadata.get('thread') or {}
             if thread.get('id') != chat_id or thread.get('cwd') != str(cwd):
                 raise StartRefused('Codex chat or working directory changed before start.')
-            if (project_id is not None and thread.get('projectId') != project_id
-                    and not (allow_legacy and thread.get('projectId') is None)):
+            # Before the first rollout is persisted, thread/read can report
+            # null despite an exact thread/start assignment on this same server.
+            current_project = thread.get('projectId')
+            if newly_created and connection.created_project is not None:
+                if connection.created_project != (chat_id, str(cwd), project_id):
+                    raise StartRefused('Codex chat placement changed since creation.')
+                if 'projectId' in thread and current_project is None:
+                    current_project = project_id
+            if (project_id is not None and current_project != project_id
+                    and not (allow_legacy and not newly_created and current_project is None)):
                 raise StartRefused('Codex chat project changed before start.')
             status = thread.get('status', {})
             if (isinstance(status,dict) and status.get('type') == 'active'
@@ -500,7 +516,7 @@ Mention preserved excluded inputs in the explanation and Markdown result.
             }
             if client_request_id is not None:
                 params['clientUserMessageId'] = client_request_id
-            if project_id and thread.get('projectId') == project_id:
+            if project_id and current_project == project_id:
                 connection.cwd = str(cwd)
                 connection.reviewer = on_approval
             result = await connection.request('turn/start',params)

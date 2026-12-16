@@ -7,7 +7,7 @@ import tempfile
 import unittest
 
 from telegram_integration.codex import CodexAppServer
-from telegram_integration.contracts import Blocked, ChatBusy, InterruptRejected, TurnInterrupted
+from telegram_integration.contracts import Blocked, ChatBusy, InterruptRejected, StartRefused, TurnInterrupted
 
 
 SERVER = r'''
@@ -63,6 +63,52 @@ for line in sys.stdin:
 
 
 class CodexAdapterTests(unittest.IsolatedAsyncioTestCase):
+    async def test_start_assignment_bridges_null_project_only_on_the_owning_first_turn(self):
+        with tempfile.TemporaryDirectory() as folder:
+            cwd = Path(folder)
+            script = cwd / 'server.py'
+            script.write_text(SERVER.replace(
+                "result={'thread':{'id':'chat-actual'}}",
+                "result={'thread':{'id':'chat-actual','cwd':p['cwd'],'projectId':p.get('projectId')}}",
+            ).replace("'status':{'type':'idle'}", "'status':{'type':'idle'},'projectId':None"))
+            codex = CodexAppServer([sys.executable, str(script), 'success'], timeout=5)
+            self.addAsyncCleanup(codex.aclose)
+            chat = await codex.create_chat(cwd, project_id='project')
+            result = await codex.run(chat, cwd, 'First', project_id='project')
+            self.assertEqual(result.status, 'completed')
+            with self.assertRaises(StartRefused):
+                await codex.run(chat, cwd, 'Resume', project_id='project')
+
+    async def test_first_turn_requires_consistent_creation_and_read_evidence(self):
+        for assigned, directory, observed, target in (
+            (None, 'cwd', None, 'project'),
+            ('project', None, None, 'project'),
+            ('foreign', 'cwd', 'project', 'project'),
+            ('project', 'other', 'project', 'project'),
+            ('project', 'cwd', 'foreign', 'project'),
+            ('project', 'cwd', 'missing', 'project'),
+            ('project', 'cwd', 'foreign', 'foreign'),
+        ):
+            with self.subTest(assigned=assigned, directory=directory, observed=observed, target=target):
+                with tempfile.TemporaryDirectory() as folder:
+                    cwd = Path(folder)
+                    script = cwd / 'server.py'
+                    creation = dict(id='chat-actual', projectId=assigned,
+                                    cwd=str(cwd) if directory == 'cwd' else directory)
+                    read = dict(id='chat-actual', cwd=str(cwd), status={'type':'idle'})
+                    if observed != 'missing':
+                        read['projectId'] = observed
+                    script.write_text(SERVER.replace(
+                        "result={'thread':{'id':'chat-actual'}}", f"result={{'thread':{creation!r}}}",
+                    ).replace(
+                        "{'id':'chat-actual','cwd':str(Path.cwd()),'status':{'type':'idle'}}", repr(read)))
+                    codex = CodexAppServer([sys.executable, str(script), 'success'], timeout=5)
+                    async with codex.execution_scope():
+                        with self.assertRaises(Blocked):
+                            chat = await codex.create_chat(cwd, project_id='project')
+                            await codex.run(chat, cwd, 'First', project_id=target)
+                    self.assertFalse((cwd / 'rollout.json').exists())
+
     async def test_parallel_interruptions_require_the_exact_live_chat_and_turn(self):
         server = SERVER.split("    if method=='turn/start':\n        text=")[0] + r"""
     if method=='turn/start':
