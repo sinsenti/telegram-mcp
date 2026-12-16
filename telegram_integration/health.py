@@ -111,6 +111,7 @@ class ListenerHealth:
         self.local = local
         self.clock = clock
         self.sleep = sleep
+        self.checked = asyncio.Event()
         self.workers = {}
         self.restart = None
         self.activity_at = {}
@@ -154,6 +155,7 @@ class ListenerHealth:
         while True:
             await self.sleep(CHECK_INTERVAL)
             self.check(periodic=True)
+            self.checked.set()
             for name, task in self.workers.items():
                 # Allow cancellation cleanup to retain ownership across ticks.
                 # A replacement is safe only once the old task has exited.

@@ -13,6 +13,7 @@ from .telegram import TelethonAdapter
 from .reconnection import TelegramConnection, watch_connectivity, TelegramAuthorizationRequired, TELEGRAM_HELP
 from .authorization import check_telegram
 from .health import ListenerHealth
+from . import alerts
 
 async def deliver(application, event, account_id, kind='new_message'):
     message=event.message
@@ -86,12 +87,24 @@ async def listen(application, client, *, sync_references=True, health=None, diag
         ready.set()
         await client.catch_up()
         if connection: connection.synchronized()
-        record('monitor_catch_up', await catch_up())
-        record('recover', await application.handle({'action':'recover'}))
+        seconds = connection.outage_seconds if connection else None
+        control = outcome.get('control_group', {}).get('group_id')
+        summarize = control and seconds is not None and seconds > 120
+        discovery = await catch_up()
+        record('monitor_catch_up', discovery)
+        if summarize:
+            before = alerts.request_states(application)
+        recovery = await application.handle({'action':'recover'})
+        record('recover', recovery)
+        if control:
+            summary = alerts.recovery_notice(application, seconds, discovery, before, recovery) if summarize else None
+            await alerts.notify_control(application, control, health, summary)
         restart('dispatch')
         restart('refresh')
         if health:
             health.workers_started(application.codex, restart=restart, **tasks)
+            if control:
+                tasks['alerts'] = asyncio.create_task(alerts.watch_control(application, control, health))
         disconnected = asyncio.create_task(client.run_until_disconnected())
         expired = asyncio.create_task(revoked.wait())
         try:

@@ -15,3 +15,9 @@ The PID printed by `start` belongs to the supervisor. It holds the session lock 
 During a retry delay, `listener` shows `stopped` and `supervisor` shows `backoff`, changing to `crash_loop` from the third consecutive failure. While a replacement runs, `supervisor` shows `running`. Check the connection and worker fields for readiness.
 
 Use `stop` to cancel recovery or `restart` to begin a fresh session with the saved queue. Sending SIGTERM to the supervisor also ends the session. A machine shutdown requires a fresh manual start.
+
+## Private alerts
+
+After more than two minutes offline, the listener sends one summary to the designated Codex Control group. It counts requests admitted by the catch-up batch, previously unfinished requests completed during recovery and requests still pending before dispatch resumes. The summary marks incomplete or unknown observations. If privacy or folder access cannot be verified, the summary waits for a verified connection to the same group.
+
+Persistent worker failures, crash loops and Codex sign-in problems also trigger a private message when Telegram is available. The background supervisor tries Ubuntu desktop notifications through `notify-send`, including instructions if Telegram sign-in expires. A working desktop notification service is optional. Neither a posted Telegram message nor an accepted desktop notification confirms that a device displayed an alert.

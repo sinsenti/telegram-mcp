@@ -161,6 +161,11 @@ class SupervisorTests(unittest.IsolatedAsyncioTestCase):
         now = 0
         delays = []
         reports = []
+        alerts = []
+
+        async def notify(text):
+            alerts.append(text)
+            return True
 
         async def worker(local, debug, stop):
             nonlocal now
@@ -184,7 +189,10 @@ class SupervisorTests(unittest.IsolatedAsyncioTestCase):
             with (local / 'session.lock').open('w') as session:
                 fcntl.flock(session, fcntl.LOCK_EX)
                 await asyncio.wait_for(supervise(local, False, reader, worker=worker,
-                                                 clock=lambda: now, sleep=sleep), 2)
+                                                 clock=lambda: now, sleep=sleep, notify=notify), 2)
+            self.assertEqual(len(alerts), 1)
+            self.assertIn('crash', alerts[0])
+            self.assertIn('telegram-codex logs', alerts[0])
             self.assertEqual(delays, [1, 2, 4, 8, 1])
             self.assertEqual([r['supervisor'] for r in reports],
                              ['backoff', 'backoff', 'crash_loop', 'crash_loop', 'backoff'])
@@ -203,3 +211,83 @@ class SupervisorTests(unittest.IsolatedAsyncioTestCase):
             self.addCleanup(os.close, writer)
             os.write(writer, b'S')
             await supervise(Path(directory), False, reader, worker=worker)
+
+    async def test_authorization_exit_explains_local_sign_in_without_restart(self):
+        from telegram_integration.lifecycle import supervise
+        notices = []
+
+        async def worker(*args):
+            return os.EX_NOPERM
+
+        async def notify(text):
+            notices.append(text)
+            return False  # No desktop daemon
+
+        with tempfile.TemporaryDirectory() as directory:
+            reader, writer = os.pipe()
+            self.addCleanup(os.close, reader)
+            self.addCleanup(os.close, writer)
+            await asyncio.wait_for(supervise(Path(directory), False, reader, worker=worker,
+                                             notify=notify), 1)
+        self.assertEqual(len(notices), 1)
+        self.assertIn('login-qr', notices[0])
+
+    async def test_supervisor_reports_worker_failure_when_telegram_unavailable(self):
+        import fcntl
+        from telegram_integration.health import ListenerHealth
+        from telegram_integration.lifecycle import supervise
+        notices = []
+        ticks = asyncio.Queue()
+        done = asyncio.Event()
+
+        async def worker(local, debug, stop):
+            health = ListenerHealth(local)
+            health.connection(False)
+            failed = asyncio.create_task(asyncio.sleep(0))
+            await failed
+            health.workers_started(None, dispatch=failed)
+            health.check(periodic=True)
+            health.check(periodic=True)
+            ticks.put_nowait(1)
+            ticks.put_nowait(2)
+            await done.wait()
+            stop.set()
+
+        async def poll(seconds):
+            if ticks.empty() and notices:
+                done.set()
+            await ticks.get()
+
+        async def notify(text):
+            notices.append(text)
+            return True
+
+        with tempfile.TemporaryDirectory() as directory:
+            local = Path(directory)
+            reader, writer = os.pipe()
+            self.addCleanup(os.close, reader)
+            self.addCleanup(os.close, writer)
+            with (local / 'listener.lock').open('w') as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                await asyncio.wait_for(supervise(local, False, reader, worker=worker,
+                                                 notify=notify, poll=poll), 1)
+        self.assertEqual(len(notices), 1)
+        self.assertIn('dispatch worker', notices[0])
+
+    async def test_desktop_notifier_does_not_inherit_listener_credentials(self):
+        from unittest.mock import patch
+        from telegram_integration.lifecycle import supervise
+
+        async def worker(*args):
+            return os.EX_NOPERM
+
+        with tempfile.TemporaryDirectory() as directory:
+            reader, writer = os.pipe()
+            self.addCleanup(os.close, reader)
+            self.addCleanup(os.close, writer)
+            with patch.dict(os.environ, TELEGRAM_API_HASH='secret'), patch('subprocess.run') as run:
+                run.side_effect = FileNotFoundError('notify-send')
+                await supervise(Path(directory), False, reader, worker=worker)
+            self.assertIn('notify-send', run.call_args.args[0])
+            self.assertNotIn('secret', str(run.call_args.args))
+            self.assertNotIn('TELEGRAM_API_HASH', run.call_args.kwargs['env'])
