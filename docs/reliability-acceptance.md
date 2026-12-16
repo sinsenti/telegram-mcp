@@ -370,3 +370,86 @@ Telegram readback confirmed one finalized receipt, one result reply and
 one byte-for-byte matching document from one execution. This verifies
 delivery after offline completion. A live model provider was outside
 the test.
+
+### Concurrent writers at `1881d36`
+
+Two native Codex CLI 0.177.4 processes shared a disposable home and
+chat C1 with a loopback provider. During T1, both competing attempts
+returned `ChatBusy` with only the original provider request outstanding.
+After release, the same client request ID completed T2 with T1's answer
+in context.
+
+Two application trials also held T1 open while a synthetic Telegram
+request R301 waited. R301 remained pending across application restart and
+recovery. No result went out while busy. After release the next dispatch
+finished T2 and another dispatch was idle. Fresh history contained only
+T1 and T2, both complete, with two provider requests. The instrumented
+trial recorded one readiness message, one result and one document through
+a fake Telegram adapter. No owner intervention was needed. This exercised
+real CLI writer contention with simulated account and catalog data.
+Concurrent input from the Desktop UI remains unverified.
+
+### Interrupted Telegram delivery at `1881d36`
+
+In a private test topic R1 produced one scripted turn. The Telegram
+adapter recorded the result text's message ID before the harness dropped
+the return value and disconnected the test client. Reporting blocked with
+one saved result. The harness rejected connection attempts for over two
+minutes while host networking stayed up. The retry loop reverified access
+after 128.05 seconds. Recovery uploaded the missing document and finalized
+the original receipt. A second recovery pass left Telegram readback at
+one text, one byte-for-byte matching file and one finished receipt.
+No manual retry was needed. This case had a durable acknowledgment.
+The harness did not route a recovery summary to a private control group.
+
+### Missed messages and confirmation deadlines at `1881d36`
+
+The harness closed the disposable application after activation and posted
+four owner messages in test topic B. It disconnected the Telegram client,
+reconnected and reopened the same state. Live Telegram history returned
+the original request R1, a message edited to add a marker, a request
+edited to remove its marker and a cancellation targeting R1. Catch-up
+admitted only R1. The next pass admitted nothing.
+
+The harness advanced the command freshness clock by 320 seconds, so the
+cancellation required confirmation. A real numeric reply after a simulated
+605 seconds left R1 pending. Another reply to that prompt after monitoring
+restarted also had no effect. A fresh direct cancellation delivered twice
+cancelled R1 once. Readback verified the prompt and cancellation reply.
+There were zero turns and zero files. The harness removed command markers
+from all seven inputs and verified the edits.
+
+An earlier harness run stopped at a Telegram rate limit and archived its
+two inputs. The successful run honored waits of six and three seconds.
+The timing offsets were isolated to command handling. This run exercised
+live history and handler delivery, without automatic event pickup.
+
+### Missing send acknowledgment at `1881d36`
+
+For a separate R2 the test suppressed the adapter's acknowledgment
+observer and withheld the successful text response. The client
+disconnected. Reporting blocked after one scripted turn and one saved
+result. After 1.98 seconds the test reverified private access. Replay
+used the original random ID. Two recovery passes finished with one
+result text, one verified document and one finalized receipt on Telegram.
+No owner retry was needed. This observation covers a short replay window
+for text only. It establishes no general server deduplication guarantee.
+
+### Deleted receipt at `1881d36`
+
+The harness verified that R3's silent running receipt belonged to the
+test request, deleted that receipt and disconnected the client. A single
+scripted turn saved its result. On reconnect the application retired the
+missing receipt. After two recovery passes Telegram contained exactly
+one result reply and one matching document for R3, with no replacement
+receipt. No manual recovery was needed.
+
+### Verification status at `1881d36`
+
+All 405 automated tests passed with the project environment and
+`PYTHONPATH=.:tests python -m unittest discover -s tests -v`.
+The regular listener stayed stopped. The live checks used disposable
+state. Gaps include prolonged host network loss, live private control
+summary delivery, a Desktop session never launched since login and
+concurrent Desktop UI input. Suspend was intentionally simulated.
+Sign-in expiry and folder revocation remain separate follow-ups.
