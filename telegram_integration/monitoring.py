@@ -191,6 +191,7 @@ class Monitoring:
                         app.db.execute("UPDATE monitoring_groups SET status='disabled' WHERE group_id=?",(group,))
                         app.db.execute("UPDATE trigger_requests SET status='paused' WHERE group_id=? AND status='pending'",(group,))
             if groups and c['action']=='monitor_enable':
+                app.progress.retry_after.clear()
                 await check_codex(app)
             if c['action']=='monitor_refresh':
                 # Defer the pass to the execution owner. Refresh can occur

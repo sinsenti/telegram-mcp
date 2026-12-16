@@ -1,16 +1,35 @@
 """One optional, silent receipt per monitored request."""
 import asyncio
 from contextlib import asynccontextmanager
+import re
 import secrets
 import time
 
 from .contracts import MissingMessage
 
 
+# Render complete plain prose only. Withhold the entire update on markers of
+# structured results, commands, paths, credentials or raw diagnostics.
+_UNSAFE = re.compile(
+    r"[^\w\s.,!?()'’“”–—…-]|\w{32}|\d{7}|\b(?:sk-|gh[pousr]_|github_pat_)"
+    r"|(?:token|secret|password|passwd|credential|bearer|authorization|cookie|"
+    r"(?:api|private|access)[ _-]?key|traceback|exception|\w+Error\b|stderr|stdout)",
+    re.IGNORECASE,
+)
+
+
+def _safe_prose(text):
+    # Leave room for the stage and duration even for supplementary characters.
+    return (isinstance(text, str) and 0 < len(text) <= 2000 and text.strip()
+            and all(c.isprintable() or c == '\n' for c in text)
+            and not _UNSAFE.search(text))
+
+
 class Progress:
     def __init__(self, app):
         self.app = app
         self.retry_after = {}
+        self.preview = None
         self.refreshing = False
         app.db.execute("""
             CREATE TABLE IF NOT EXISTS request_progress (
@@ -66,8 +85,13 @@ class Progress:
         try:
             yield
         finally:
+            self.preview = None
             timer.cancel()
             await asyncio.gather(timer, return_exceptions=True)
+
+    async def commentary(self, request_id, turn_id, text):
+        self.preview = (request_id, turn_id, text) if _safe_prose(text) else None
+        await self.refresh()
 
     async def refresh(self):
         app = self.app
@@ -94,14 +118,15 @@ class Progress:
             SELECT sequence, group_id, r.message_id, json_extract(r.data, '$.topic_id'),
                    account_id, status, random_id, p.message_id, rendered,
                    started, stage, changed, coalesce(json_extract(t.data, '$.phase'), json_extract(r.data, '$.outcome.phase')),
-                   json_extract(t.data, '$.turn_id'), json_extract(t.data, '$.cancel_request.status')
+                   json_extract(t.data, '$.turn_id'), json_extract(t.data, '$.cancel_request.status'),
+                   json_extract(t.data, '$.client_request_id')
             FROM request_progress p JOIN trigger_requests r USING(sequence)
             LEFT JOIN tasks t ON t.id=json_extract(r.data, '$.task_id')
             WHERE NOT retired AND status != 'paused' AND terminal IS NOT status ORDER BY sequence
         """).fetchall()
         position = 0
         for (seq, group, source, topic, account, status, random_id, message, rendered,
-             started, previous, changed, phase, turn, cancellation) in rows:
+             started, previous, changed, phase, turn, cancellation, request_id) in rows:
             active = status in ('pending', 'running')
             if active:
                 position += 1
@@ -127,7 +152,11 @@ class Progress:
             if previous == stage and self.retry_after.get(seq, 0) > now:
                 continue
             self.retry_after.pop(seq, None)
-            if previous != stage or (active and now - changed >= 60):
+            preview = ''
+            if stage == 'Running' and self.preview and self.preview[:2] == (request_id, turn):
+                preview = self.preview[2]
+            if previous != stage or (active and (now - changed >= 60
+                    or preview != (rendered or '').partition('\n')[2])):
                 changed = now
                 with app.db:
                     app.db.execute("UPDATE request_progress SET stage=?, changed=?, terminal=NULL WHERE sequence=?",
@@ -135,6 +164,8 @@ class Progress:
             minutes, seconds = divmod(max(0, int(changed - started)), 60)
             duration = f'{minutes}m {seconds:02d}s' if minutes else f'{seconds}s'
             text = f'{stage} · {duration}'
+            if preview:
+                text += '\n' + preview
             if text == rendered or app.control.is_group(group) or (random_id is not None and message is None):
                 continue
             try:

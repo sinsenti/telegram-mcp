@@ -62,6 +62,49 @@ for line in sys.stdin:
 
 
 class CodexAdapterTests(unittest.IsolatedAsyncioTestCase):
+    async def test_only_completed_commentary_for_the_accepted_turn_reaches_progress(self):
+        item = dict(type='agentMessage', phase='commentary', text='Private')
+        params = dict(threadId='chat-actual', turnId='turn-actual', item=item)
+        events = [
+            dict(method='item/agentMessage/delta', params=dict(params, delta='Fragment')),
+            dict(method='item/started', params=params),
+            dict(method='item/completed', params=dict(params, threadId='other')),
+            dict(method='item/completed', params=dict(params, turnId='other')),
+        ]
+        for change in (dict(type='reasoning'), dict(type='commandExecution'), dict(phase=None),
+                       dict(phase='partial_answer'), dict(moderation={'moderated': True}),
+                       dict(text='Reviewing the tests.')):
+            events.append(dict(method='item/completed', params=dict(params, item=dict(item, **change))))
+        server = SERVER.replace("        rollout.write_text", "        for event in " + repr(events)
+                                + ": print(json.dumps(event), flush=True)\n        rollout.write_text")
+        updates = []
+
+        async def commentary(turn, text):
+            updates.append((turn, text))
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)
+            script = path / 'server.py'
+            script.write_text(server)
+            codex = CodexAppServer([sys.executable, str(script), 'success'])
+            chat = await codex.create_chat(path)
+            result = await codex.run(chat, path, 'Write the answer', on_commentary=commentary)
+            self.assertEqual(result.explanation, 'Done.')
+            self.assertEqual(updates, [('turn-actual', 'Reviewing the tests.'), ('turn-actual', 'Working')])
+
+    async def test_commentary_failure_does_not_lose_completed_result(self):
+        async def offline(turn, text):
+            raise ConnectionError()
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)
+            script = path / 'server.py'
+            script.write_text(SERVER)
+            codex = CodexAppServer([sys.executable, str(script), 'success'])
+            chat = await codex.create_chat(path)
+            result = await codex.run(chat, path, 'Write the answer', on_commentary=offline)
+            self.assertEqual(result.explanation, 'Done.')
+
     async def test_creates_and_resumes_actual_chat_without_permission_overrides(self):
         with tempfile.TemporaryDirectory() as folder:
             path=Path(folder)

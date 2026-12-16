@@ -621,6 +621,14 @@ class Application:
             if hasattr(self,'folder_access'):
                 await self.folder_access.interrupt_if_revoked(task)
                 await self.progress.refresh()
+        request_id = task['client_request_id']
+
+        async def commentary(turn_id, update):
+            if request_id and task.get('turn_id') == turn_id:
+                await self.progress.commentary(request_id, turn_id, update)
+
+        if hasattr(self.telegram, 'send_progress'):
+            route['on_commentary'] = commentary
         prompt=text+'\n\nReturn the result as Markdown in your final answer. Identify blockers explicitly.'
         try:
             return await self.codex.run(task['chat_id'],Path(task.get('cwd',task['folder'])),prompt,
@@ -636,6 +644,8 @@ class Application:
                 task.update(status='blocked', phase='start_refused', reason=str(exc))
             self._save(task)
             raise
+        finally:
+            request_id = None
 
     async def _handle(self, c):
         action = c['action']
