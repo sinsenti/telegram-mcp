@@ -9,6 +9,9 @@ from .reconnection import TELEGRAM_HELP, TelegramAuthorizationRequired
 
 TELEGRAM_ERRORS = (errors.UnauthorizedError, errors.AuthKeyDuplicatedError, TelegramAuthorizationRequired)
 CODEX_HELP = 'Run codex login with the original account to resume queued work.'
+API_KEY_MODE = 'apiKey'
+UNVERIFIED_HELP = ('Codex cannot verify the original API-key account after sign-out. '
+                   'Keep work paused and review the original requests before resubmitting.')
 GUIDANCE = {'telegram': TELEGRAM_HELP, 'codex': CODEX_HELP}
 
 
@@ -23,8 +26,9 @@ def setting(db, key):
 
 
 def sign_in_required(db):
-    return {service: text for service, text in GUIDANCE.items()
-            if setting(db, service + '_sign_in')}
+    return {service: UNVERIFIED_HELP if status == 'unverified' else text
+            for service, text in GUIDANCE.items()
+            if (status := setting(db, service + '_sign_in'))}
 
 
 def require_sign_in(db, service):
@@ -54,6 +58,10 @@ async def check_codex(app):
     if identity is None:
         return require_sign_in(app.db, 'codex')
     digest = hashlib.sha256(identity.encode()).hexdigest()
+    if identity == API_KEY_MODE and setting(app.db, 'codex_sign_in'):
+        with app.db:
+            app.db.execute("UPDATE settings SET value='unverified' WHERE key='codex_sign_in'")
+        return dict(status='pending', service='codex', reason=UNVERIFIED_HELP, sign_in=True)
     with app.db:
         app.db.execute("INSERT OR IGNORE INTO settings VALUES ('codex_owner', ?)", (digest,))
     if setting(app.db, 'codex_owner') != digest:

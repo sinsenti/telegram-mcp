@@ -1,12 +1,13 @@
 """Local app-server launcher. Configured model and permission policy are inherited."""
 import asyncio
+import hashlib
 from contextlib import asynccontextmanager
 import json
 from pathlib import Path
 from dataclasses import asdict
 from copy import deepcopy
 
-from .authorization import CodexAuthorizationRequired
+from .authorization import API_KEY_MODE, CodexAuthorizationRequired
 from .contracts import Blocked, ChatBusy, StartRefused, RunResult, InputEvidence, TurnObservation, ResultArtifact
 
 
@@ -184,7 +185,7 @@ class CodexAppServer:
                     await process.wait()
 
     async def account_identity(self):
-        """Use only the app-server's stable user ID, never a token or email."""
+        """Use account metadata only. API-key mode exposes no stable user identity."""
         try:
             async with asyncio.timeout(min(self.timeout, 15)):
                 async with self._connect(Path.cwd()) as connection:
@@ -195,10 +196,16 @@ class CodexAppServer:
             raise
         if result.get('requiresOpenaiAuth') is True and result.get('account', False) is None:
             return None
+        account = result.get('account') or {}
+        if account.get('type') == 'apiKey':
+            return API_KEY_MODE
         identity = result.get('userId')
-        if not result.get('account') or not isinstance(identity, str) or not identity:
-            raise Blocked('No stable Codex account identity available')
-        return identity
+        if account and isinstance(identity, str) and identity:
+            return 'user:' + identity
+        email = account.get('email')
+        if account.get('type') == 'chatgpt' and isinstance(email, str) and email.strip():
+            return 'email:' + hashlib.sha256(email.strip().encode()).hexdigest()
+        raise Blocked('No stable Codex account identity available')
 
     async def create_chat(self, cwd: Path, project_id: str | None = None) -> str:
         # New threads have no resumable rollout until their first turn. Keep the

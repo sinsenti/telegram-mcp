@@ -19,3 +19,11 @@ Verification uses the public application interface, real SQLite/task files and e
 The [isolated app-server baseline](https://github.com/sinsenti/telegram-mcp/issues/25#issuecomment-7749836424) used a substitute model. Replaying a request after a lost acknowledgment duplicated its input even with the same client UUID. Without replay, the completed turn showed one matching message after restart. Controlled live verification of consumption is still missing.
 
 Before enabling steering, persist the owned thread, live turn and instruction identity before submission. Reject changed or completed targets. On lost acknowledgment, inspect only that turn's history, report any uncertainty and never replay automatically. Verify stale targets, completion races, lost responses and restart in a controlled live run that demonstrates only the intended turn consumed the instruction once.
+
+## Renewal after sign-out
+
+Use `telegram-codex health` to see which service needs sign-in. Restore the original Telegram session or run `telegram-codex login-qr` for the original account, then run `telegram-codex start`. Telegram sign-out stops the supervisor so it cannot repeatedly open a revoked session. For Codex, run `codex login` with the original account. The running listener checks pending work again after 30 seconds.
+
+Monitoring pins the first available Codex identity to the local state directory. It stores a digest of the app-server user ID, falling back to a digest derived from the ChatGPT email if the server omits the ID. A changed identity or a change of identity format can therefore keep work paused. A state directory with no prior binding cannot verify which account was in use before this feature was installed.
+
+API-key mode exposes only its login type. The listener accepts that mode on first use and cannot detect a key change without an observed sign-out. After an observed expiry it keeps requests paused because the app-server cannot verify that the same account returned. Review the original requests and any existing turns before resubmitting in a separately configured state directory. No API key is requested for comparison.

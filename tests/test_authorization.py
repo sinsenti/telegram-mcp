@@ -18,7 +18,7 @@ class AuthorizationTests(unittest.IsolatedAsyncioTestCase):
         async def message(group, identity):
             return Message(group, identity, '#codex write greeting', topic_id=2)
         self.telegram.message = message
-        self.codex.account_identity = AsyncMock(return_value='original-user')
+        self.codex.account_identity = AsyncMock(return_value='user:original-user')
         await self.app.handle(dict(action='monitor_enable'))
         await self.event(101)
         await self.event(102)
@@ -43,7 +43,7 @@ class AuthorizationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('original', changed['reason'])
         self.assertNotIn('someone-else', str(changed))
         self.assertFalse(self.codex.created)
-        self.codex.account_identity.return_value = 'original-user'
+        self.codex.account_identity.return_value = 'user:original-user'
         self.assertEqual((await self.dispatch())['message_id'], 101)
         self.assertEqual((await self.dispatch())['message_id'], 102)
         self.assertEqual((await self.dispatch())['status'], 'idle')
@@ -78,6 +78,8 @@ class AuthorizationTests(unittest.IsolatedAsyncioTestCase):
         result={'requiresOpenaiAuth':True, 'account':None, 'userId':None}
         if sys.argv[-1]=='active':
             result.update(account={'type':'chatgpt','email':'private@example.com'},userId='original-user')
+        elif sys.argv[-1]=='legacy':
+            result.update(account={'type':'chatgpt','email':'private@example.com'})
         elif sys.argv[-1]=='offline':
             print(json.dumps({'id':m['id'],'error':{'message':'private timeout'}}), flush=True)
             continue
@@ -93,7 +95,11 @@ class AuthorizationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('executable', missing['reason'])
         self.assertNotIn('login', missing['reason'])
         self.app.codex = CodexAppServer([sys.executable, str(script), 'active'])
-        self.assertEqual(await self.app.codex.account_identity(), 'original-user')
+        self.assertEqual(await self.app.codex.account_identity(), 'user:original-user')
+        self.app.codex = CodexAppServer([sys.executable, str(script), 'legacy'])
+        legacy = await self.app.codex.account_identity()
+        self.assertNotIn('private', legacy)
+        self.assertEqual(await self.app.codex.account_identity(), legacy)
 
     async def test_captured_request_waits_for_both_original_identities(self):
         import asyncio
@@ -108,7 +114,7 @@ class AuthorizationTests(unittest.IsolatedAsyncioTestCase):
         self.codex.account_identity.return_value = 'foreign-user'
         self.assertEqual((await self.app.handle(dict(action='recover')))['status'], 'blocked')
         self.assertFalse(self.codex.created)
-        self.codex.account_identity.return_value = 'original-user'
+        self.codex.account_identity.return_value = 'user:original-user'
         self.telegram.self_id = AsyncMock(return_value=78)
         self.assertEqual((await self.app.handle(dict(action='recover')))['status'], 'blocked')
         self.assertFalse(self.codex.created)
@@ -177,3 +183,27 @@ class AuthorizationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.dispatch())['message_id'], 101)
         self.assertEqual((await self.dispatch())['message_id'], 102)
         self.assertEqual(len(self.codex.runs), 2)
+
+    async def test_api_key_can_start_but_cannot_prove_ownership_after_expiry(self):
+        import sys
+        from telegram_integration.codex import CodexAppServer
+        from test_codex import SERVER
+        script = self.root/'api.py'
+        script.write_text(SERVER.replace("Path('server.pid')", "Path(__file__).with_suffix('.pid')")
+            .replace("    result={}", """    result={}
+    if method=='account/read':
+        result={'requiresOpenaiAuth':True, 'account':{'type':'apiKey'}, 'userId':None}"""))
+        key = CodexAppServer([sys.executable, str(script), 'key'])
+        await self.app.close()
+        self.codex.account_identity = key.account_identity
+        self.app = Application(self.root/'api-db', self.root/'api-tasks', self.telegram, self.codex, catalog=self.catalog)
+        await self.app.handle(dict(action='configure', folder_id=8))
+        await self.app.handle(dict(action='monitor_enable'))
+        await self.event(101)
+        await self.event(102)
+        self.assertEqual((await self.dispatch())['status'], 'finished')
+        self.codex.account_identity = AsyncMock(return_value=None)
+        self.assertIn('codex login', (await self.dispatch())['reason'])
+        self.codex.account_identity = key.account_identity
+        self.assertIn('verify', (await self.dispatch())['reason'])
+        self.assertEqual(len(self.codex.runs), 1)
