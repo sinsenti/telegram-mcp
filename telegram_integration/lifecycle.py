@@ -110,7 +110,7 @@ async def serve(args, control):
     try:
         await task
     except TelegramAuthorizationRequired:
-        raise SystemExit(77) from None
+        raise SystemExit(os.EX_NOPERM) from None
     except asyncio.CancelledError:
         pass
     finally:

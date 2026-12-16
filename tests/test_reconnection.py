@@ -40,9 +40,6 @@ class Network:
                 network.owners -= 1
                 network.offline.set()
 
-            async def is_user_authorized(self):
-                return network.authorized
-
             async def get_me(self):
                 return SimpleNamespace(id=getattr(network, "account", 77)) if network.authorized else None
 

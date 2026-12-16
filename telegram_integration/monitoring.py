@@ -420,12 +420,14 @@ class Monitoring:
                 outcome = await Recovery(app).one(task)
             else:
                 outcome=await app._handle(dict(action='task',group_id=group,message_id=message,scope='topic',destination='project',context_upper_bound=message,request_sequence=sequence,source_topic_id=trigger.topic_id))
-        except (ConnectionError, TimeoutError) as error:
+        except (ConnectionError, TimeoutError, *TELEGRAM_ERRORS) as error:
             # Only an unbound claim precedes every external task effect.
             with app.db:
                 released=app.db.execute(
                     "UPDATE trigger_requests SET status='pending' WHERE sequence=? AND status='running' AND json_extract(data,'$.task_id') IS NULL",
                     (sequence,)).rowcount
+            if isinstance(error, TELEGRAM_ERRORS):
+                raise
             if released:
                 return {'status':'pending','reason':'Telegram read unavailable. Retrying the original request.'}
             outcome={'status':'blocked','reason':str(error)}

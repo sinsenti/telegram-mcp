@@ -137,6 +137,7 @@ class AuthorizationTests(unittest.IsolatedAsyncioTestCase):
         from test_codex import SERVER
         script = self.root/'expired.py'
         script.write_text(SERVER.replace("Path('server.pid')", "Path(__file__).with_suffix('.pid')")
+            .replace("'status':{'type':'idle'}", "'projectId':'server-help','status':{'type':'idle'}")
             .replace("    result={}", """    result={}
     if method=='account/read':
         result={'requiresOpenaiAuth':True, 'account':{'type':'chatgpt'}, 'userId':'original-user'}""")
@@ -144,9 +145,35 @@ class AuthorizationTests(unittest.IsolatedAsyncioTestCase):
                      "'turn':{'id':'turn-actual','status':'failed','error':{'codexErrorInfo':'unauthorized','message':'private detail'}}"))
         self.app.codex = CodexAppServer([sys.executable, str(script), 'expired'])
         result = await self.dispatch()
-        self.assertEqual(result['turn_id'], 'turn-actual')
+        self.assertEqual(result.get('turn_id'), 'turn-actual', result)
         self.assertIn('codex login', result['reason'])
         self.assertNotIn('private detail', str(result))
         status = await self.app.handle(dict(action='monitor_status'))
         self.assertIn('codex', status['sign_in_required'])
         self.assertEqual([r['status'] for r in status['requests']], ['uncertain', 'pending'])
+
+    async def test_health_command_reports_sign_in_without_account_details(self):
+        self.codex.account_identity.return_value = 'foreign-user'
+        await self.dispatch()
+        self.telegram.message = AsyncMock(return_value=Message(10, 103, '#health', topic_id=2))
+        sent = []
+        async def send(group, reply, text, topic):
+            sent.append(text)
+            return '203'
+        self.telegram.send_text = send
+        await self.app.handle(dict(action='telegram_event', kind='new_message', group_id=10,
+                                   message_id=103, sender_id=77, account_id=77, text='#health'))
+        self.assertIn('codex login', sent[0])
+        self.assertNotIn('foreign-user', sent[0])
+
+    async def test_auth_loss_after_trigger_before_task_binding_releases_only_that_claim(self):
+        from telethon.errors import SessionRevokedError
+        original = self.telegram.message
+        self.telegram.message = AsyncMock(side_effect=[
+            await original(10, 101), SessionRevokedError(None)])
+        paused = await self.dispatch()
+        self.assertIn('login-qr', paused['reason'])
+        self.telegram.message = original
+        self.assertEqual((await self.dispatch())['message_id'], 101)
+        self.assertEqual((await self.dispatch())['message_id'], 102)
+        self.assertEqual(len(self.codex.runs), 2)
