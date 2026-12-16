@@ -23,6 +23,7 @@ class Catchup:
         if await app.telegram.self_id()!=int(account[0]):
             raise Blocked('Monitoring state belongs to a different Telegram account; use its original session')
         allowed=await app.telegram.allowed_groups(int(folder[0]))
+        await app.folder_access.revoke_removed(allowed)
         pages=[]
         for group,cutoff,status in app.db.execute('SELECT * FROM monitoring_groups ORDER BY group_id').fetchall():
             if group not in allowed or status!='ready':

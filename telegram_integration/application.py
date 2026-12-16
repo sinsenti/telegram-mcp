@@ -6,7 +6,7 @@ import os
 import sqlite3
 import stat
 import uuid
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from .contracts import Blocked, CodexAdapter, TelegramAdapter, TaskInput
 from .attachments import owned_directory, family, digest, validate_evidence, FAMILIES
@@ -167,7 +167,10 @@ class Application:
         if len({m.message_id for m in context.messages}) != len(context.messages):
             raise Blocked('Telegram returned duplicate context identities')
         await self._access(group)
-        return context
+        messages = self.monitoring.task_messages(context.messages)
+        if not any(m.message_id == message for m in messages):
+            raise Blocked("Operational messages cannot be task instructions")
+        return replace(context, messages=messages)
 
     async def _page(self, identity, offset, page_size):
         saved = self._selection(identity)
@@ -247,6 +250,8 @@ class Application:
                 finally:
                     fcntl.flock(ownership,fcntl.LOCK_UN)
         except Exception as exc:
+            if action in ('configure','monitor_enable') and isinstance(exc, (OSError, asyncio.IncompleteReadError)):
+                return {'status':'blocked','reason':'Telegram access check unavailable','transient':True}
             return {'status':'blocked','reason':str(exc)}
 
     async def _send_generated(self, kind, group, *args, operation_key=None, document_sha256=None):
@@ -441,6 +446,7 @@ class Application:
             raise Blocked('Chat linking requires a Telegram topic')
         normalized = {'group_id':message.group_id,'topic_id':message.topic_id}
         if text.lower() == '#link':
+            self.monitoring.remember_control(message.group_id, message.message_id)
             return await self._link(normalized)
         self.db.execute('CREATE TABLE IF NOT EXISTS topic_choices (group_id INTEGER, topic_id INTEGER, choice_id TEXT, PRIMARY KEY(group_id,topic_id))')
         row = self.db.execute('SELECT choice_id FROM topic_choices WHERE group_id=? AND topic_id=?',(message.group_id,message.topic_id)).fetchone()
@@ -669,7 +675,12 @@ class Application:
                 project = await self._project(source['group_id'])
                 if project.get('status') == 'project_choice':
                     return project
-                selected = await self._read(source['group_id'],source['message_id'])
+                if c.get('request_sequence') is not None:
+                    selected = await self.monitoring.read_trigger(source['group_id'],source['message_id'],c['source_topic_id'])
+                    if selected is None:
+                        return {'status':'cancelled'}
+                else:
+                    selected = await self._read(source['group_id'],source['message_id'])
                 if selected.topic_id is None:
                     raise Blocked('Project routing requires a Telegram topic')
                 row = self.db.execute('SELECT task_id FROM topic_tasks WHERE group_id=? AND topic_id=?',(source['group_id'],selected.topic_id)).fetchone()
