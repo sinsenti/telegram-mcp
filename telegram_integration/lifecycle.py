@@ -14,8 +14,9 @@ import time
 from types import SimpleNamespace
 
 from . import listener
-from .reconnection import TelegramAuthorizationRequired
+from .reconnection import TelegramAuthorizationRequired, TELEGRAM_HELP
 from .health import STABLE_RUNTIME
+from .alerts import CRASH_HELP, desktop_notice, watch_desktop
 
 
 def _claim(file):
@@ -149,7 +150,7 @@ def _publish(local, state, failures):
 
 
 async def supervise(local, debug, control, *, worker=run_worker, clock=time.monotonic,
-                    sleep=asyncio.sleep):
+                    sleep=asyncio.sleep, notify=desktop_notice, poll=asyncio.sleep):
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
 
@@ -159,6 +160,7 @@ async def supervise(local, debug, control, *, worker=run_worker, clock=time.mono
 
     loop.add_reader(control, shutdown)
     loop.add_signal_handler(signal.SIGTERM, shutdown)
+    desktop = asyncio.create_task(watch_desktop(local, notify, poll))
     try:
         failures = 0
         retry_seconds = 1
@@ -169,13 +171,18 @@ async def supervise(local, debug, control, *, worker=run_worker, clock=time.mono
                 code = await worker(local, debug, stop)
             except OSError:
                 code = None  # Failure to launch also needs backoff.
-            if stop.is_set() or code == os.EX_NOPERM:  # Authorization requires owner action.
+            if stop.is_set():
+                return
+            if code == os.EX_NOPERM:
+                await notify(TELEGRAM_HELP)
                 return
             if clock() - started >= STABLE_RUNTIME:
                 failures = 0
                 retry_seconds = 1
             failures += 1
             _publish(local, 'crash_loop' if failures >= 3 else 'backoff', failures)
+            if failures == 3:
+                await notify(CRASH_HELP)
             delay = asyncio.create_task(sleep(retry_seconds))
             retry_seconds = min(300, 2 * retry_seconds)
             stopping = asyncio.create_task(stop.wait())
@@ -188,6 +195,8 @@ async def supervise(local, debug, control, *, worker=run_worker, clock=time.mono
     finally:
         loop.remove_reader(control)
         loop.remove_signal_handler(signal.SIGTERM)
+        desktop.cancel()
+        await asyncio.gather(desktop, return_exceptions=True)
 
 
 if __name__ == '__main__':
