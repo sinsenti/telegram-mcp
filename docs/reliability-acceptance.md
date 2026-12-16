@@ -207,7 +207,14 @@ did not test automatic event pickup or execute a model.
 - **B, two simulated notices.** The harness sent separate failure and
   attention examples through the Telegram adapter. These exercised delivery
   only. Telegram returned both notices and both result messages as non-silent.
-  Phone alerts remain unverified pending device observation.
+
+**Phone result — zero alerts.** The owner observed no lock-screen alerts,
+sounds or vibrations during the test. Telegram readback marked the receipt,
+completion, file and both notices as outgoing from the connected owner.
+Only the receipt had the silent flag. The four non-silent messages reached
+the topics without alerting the phone. Same-account delivery is a likely
+explanation. Device and chat settings were not independently checked, and
+there was no incoming-message control. Do not rely on this route for alerts.
 
 The harness edited its three test inputs to remove command markers and
 verified that none remained active. A three-second Telegram rate limit
