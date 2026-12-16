@@ -271,3 +271,16 @@ class RetryTests(unittest.IsolatedAsyncioTestCase):
         await self.dispatch()
         self.assertIn('input', self.sent[-1][2].lower())
         self.assertEqual(self.starts, [])
+
+    async def test_saved_retry_waits_for_original_codex_account(self):
+        from unittest.mock import AsyncMock
+        self.codex.account_identity = AsyncMock(return_value='original-user')
+        await self.dispatch()
+        await self.command()
+        await self.restart()
+        self.codex.account_identity.return_value = 'changed-user'
+        self.assertIn('codex login', (await self.dispatch())['reason'])
+        self.assertEqual(len(self.starts), 1)
+        self.codex.account_identity.return_value = 'original-user'
+        self.assertEqual((await self.dispatch())['run'], 2)
+        self.assertEqual(len(self.starts), 2)

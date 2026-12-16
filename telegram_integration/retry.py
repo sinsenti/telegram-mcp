@@ -2,6 +2,7 @@
 import json
 from pathlib import Path
 
+from .authorization import check_codex, check_telegram
 from .contracts import Blocked
 from .recovery import Recovery
 
@@ -93,6 +94,10 @@ async def dispatch_retry(app):
     """).fetchone()
     if not row:
         return None
+    await check_telegram(app)
+    pause = await check_codex(app)
+    if pause:
+        return pause
     sequence, data = row
     event = json.loads(data)
     target = event.pop('retry_target')
