@@ -3,7 +3,7 @@ from contextlib import nullcontext
 from enum import StrEnum
 import json
 import re
-from . import commands
+from . import commands, request_actions
 from .contracts import Blocked, MissingMessage
 
 MARKER = re.compile(r'(?<!\w)#codex(?!\w)', re.IGNORECASE)
@@ -17,14 +17,50 @@ class Monitoring:
     def __init__(self, app):
         self.app=app
         self.recovery_due=False
+        self.request_prompts = {}
         app.db.executescript('''
             CREATE TABLE IF NOT EXISTS monitoring_groups (group_id INTEGER PRIMARY KEY, cutoff INTEGER, status TEXT);
+            CREATE TABLE IF NOT EXISTS request_commands (id TEXT PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS trigger_requests (sequence INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER, group_id INTEGER, message_id INTEGER, data TEXT, status TEXT, UNIQUE(account_id,group_id,message_id));
             CREATE TABLE IF NOT EXISTS discovery_progress (group_id INTEGER PRIMARY KEY, message_id INTEGER);
             CREATE TABLE IF NOT EXISTS held_events (group_id INTEGER, message_id INTEGER, data TEXT, reason TEXT, PRIMARY KEY(group_id,message_id));
+            CREATE TABLE IF NOT EXISTS control_messages (group_id INTEGER, message_id INTEGER, PRIMARY KEY(group_id,message_id));
             CREATE TABLE IF NOT EXISTS generated_messages (group_id INTEGER, message_id INTEGER, PRIMARY KEY(group_id,message_id));
             CREATE TABLE IF NOT EXISTS generated_sends (id TEXT PRIMARY KEY, group_id INTEGER, status TEXT);
         ''')
+
+    def remember_control(self, group, message, *, commit=True):
+        with self.app.db if commit else nullcontext():
+            self.app.db.execute('INSERT OR IGNORE INTO control_messages VALUES (?,?)', (group, message))
+
+    def is_control(self, group, message):
+        return self.app.db.execute('SELECT 1 FROM control_messages WHERE group_id=? AND message_id=?',
+                                   (group, message)).fetchone() is not None
+
+    def generated(self, group, message):
+        return self.app.db.execute('SELECT 1 FROM generated_messages WHERE group_id=? AND message_id=?',
+                                   (group, message)).fetchone() is not None
+
+    def task_messages(self, messages):
+        """Keep results even when they quote commands. Remember newly seen controls across edits."""
+        selected = []
+        with self.app.db:
+            for item in messages:
+                group, message = item.group_id, item.message_id
+                if self.generated(group, message):
+                    if self.app.outgoing.is_result(group, message):
+                        selected.append(item)
+                    continue
+                if self.is_control(group, message):
+                    continue
+                selection = (item.reply_to_id and item.text.strip().isdecimal()
+                             and self.generated(group, item.reply_to_id)
+                             and not self.app.outgoing.is_result(group, item.reply_to_id))
+                if commands.command_name(item.text) or selection:
+                    self.remember_control(group, message, commit=False)
+                    continue
+                selected.append(item)
+        return tuple(selected)
 
     def requires_recovery(self):
         """Unfinished external Codex work blocks every new execution owner."""
@@ -99,6 +135,8 @@ class Monitoring:
                     'groups':[dict(group_id=r[0],cutoff=r[1],status=r[2]) for r in app.db.execute('SELECT * FROM monitoring_groups')],
                     'requests':[dict(sequence=r[0],group_id=r[1],message_id=r[2],status=r[3],task_id=json.loads(r[4]).get('task_id'),outcome=json.loads(r[4]).get('outcome')) for r in app.db.execute('SELECT sequence,group_id,message_id,status,data FROM trigger_requests ORDER BY sequence')]}
         if c['action'] in ('monitor_enable','monitor_refresh','folder_changed'):
+            if c['action'] == 'monitor_enable':
+                self.request_prompts.clear()
             folder=app.db.execute("SELECT value FROM settings WHERE key='folder'").fetchone()
             if not folder: raise Blocked('Select a folder before enabling monitoring')
             account=await app.telegram.self_id()
@@ -168,12 +206,16 @@ class Monitoring:
             elif c.get('edited'): reason='Edited history cannot prove the original request marker'
             elif c.get('sender_id')!=int(account[0]) or c.get('account_id')!=int(account[0]): reason='Request is not authored by the connected user'
             elif message<=activation[0]: reason='Message predates readiness'
-            elif app.db.execute('SELECT 1 FROM generated_messages WHERE group_id=? AND message_id=?',(group,message)).fetchone(): reason='Integration-generated message'
+            elif self.generated(group, message): reason='Integration-generated message'
             elif app.db.execute("SELECT 1 FROM generated_sends WHERE group_id=? AND status!='confirmed'",(group,)).fetchone():
                 disposition=AdmissionDisposition.HELD
                 reason='Unresolved integration send; waiting for reconciliation'
             command=commands.command_name(c.get('text',''))
+            if command:
+                self.remember_control(group, message, commit=commit)
             marker=not command and not app.control.is_group(group) and bool(MARKER.search(c.get('text','')))
+            if marker and self.is_control(group, message):
+                reason = 'Previously observed operational message'
             if reason:
                 if disposition is AdmissionDisposition.HELD:
                     with app.db if commit else nullcontext():
@@ -182,7 +224,7 @@ class Monitoring:
             # Discovery progress and admission are one commit, including harmless context messages.
             with app.db if commit else nullcontext():
                 app.db.execute('INSERT INTO discovery_progress VALUES (?,?) ON CONFLICT(group_id) DO UPDATE SET message_id=MAX(message_id,excluded.message_id)',(group,message))
-                if command in commands.READ_ONLY and not commit:
+                if command in commands.READ_ONLY | commands.REQUEST_ACTIONS and not commit:
                     # Catch-up commits observations and cursors together. Drain
                     # after that transaction so a rejected batch never sends.
                     app.db.execute('INSERT OR IGNORE INTO held_events VALUES (?,?,?,?)',
@@ -195,6 +237,12 @@ class Monitoring:
                 return await commands.dispatch(app,c)
             if app.control.is_group(group):
                 return {'status':'ignored','reason':'Codex Control is reserved for operations'}
+            if command in commands.REQUEST_ACTIONS:
+                return await request_actions.dispatch(app, c, command)
+            if not replay and self.request_prompts and c.get("text", "").strip().isdecimal():
+                result = await request_actions.dispatch(app, c, None)
+                if result is not None:
+                    return result
             if not replay and (command=='#link' or c.get('text','').strip().isdigit()):
                 if app.lock.locked():
                     return {'status':'held','reason':'Execution is active; resend the chat command after it finishes'}
