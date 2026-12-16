@@ -4,6 +4,7 @@ from enum import StrEnum
 import json
 import re
 from . import commands
+from .authorization import check_codex
 from .contracts import Blocked, MissingMessage
 
 MARKER = re.compile(r'(?<!\w)#codex(?!\w)', re.IGNORECASE)
@@ -152,6 +153,8 @@ class Monitoring:
                     if group not in groups:
                         app.db.execute("UPDATE monitoring_groups SET status='disabled' WHERE group_id=?",(group,))
                         app.db.execute("UPDATE trigger_requests SET status='paused' WHERE group_id=? AND status='pending'",(group,))
+            if groups and c['action']=='monitor_enable':
+                await check_codex(app)
             if c['action']=='monitor_refresh':
                 # Defer the pass to the execution owner. Refresh can occur
                 # during a turn and must not wait on (or close) its adapter.
@@ -319,6 +322,8 @@ class Monitoring:
         if not MARKER.search(trigger.text):
             with app.db: app.db.execute("UPDATE trigger_requests SET status='cancelled' WHERE sequence=? AND status='pending'",(sequence,))
             return {'status':'cancelled'}
+        pause = await check_codex(app)
+        if pause: return pause
         event['source_topic_id']=trigger.topic_id
         with app.db:
             claimed=app.db.execute("UPDATE trigger_requests SET status='running',data=? WHERE sequence=? AND status='pending'",(json.dumps(event),sequence)).rowcount
