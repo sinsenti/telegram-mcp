@@ -1,5 +1,6 @@
 """Local listener: translate Telethon envelopes into the shared application seam."""
 import argparse
+from contextlib import nullcontext
 import asyncio
 import fcntl
 import os
@@ -55,21 +56,26 @@ async def listen(application, client, *, sync_references=True, health=None, diag
         if health and outcome['status']=='caught_up':
             health.synced()
         return outcome
-    async def worker():
-        nonlocal startup_pending
-        if startup_pending:
+    startup_complete = asyncio.Event()
+    async def dispatch(name):
+        extra = name != 'dispatch'
+        if not extra and not startup_complete.is_set():
             recovery = await application.handle({'action': 'recover'})
             record('recover', recovery)
             if control:
                 summary = alerts.recovery_notice(application, seconds, discovery, before, recovery) if summarize else None
                 await alerts.notify_control(application, control, health, summary)
-            startup_pending = False
             if revoked.is_set():
                 return
+            startup_complete.set()
         while True:
+            if extra:
+                with health.waiting_for_work(name) if health else nullcontext():
+                    await startup_complete.wait()
+                    await application.claims.active.wait()
             outcome=await application.handle({'action':'dispatch_pending'})
             record('dispatch_pending', outcome)
-            if health: health.activity('dispatch')
+            if health: health.activity(name)
             await sleep(30 if outcome.get('service') == 'codex' else 0.25)
     async def refresh():
         while True:
@@ -90,8 +96,11 @@ async def listen(application, client, *, sync_references=True, health=None, diag
     tasks = {}
     def restart(name):
         if name in tasks:
-            record(f"{name}_worker", {"status": "failed"})
-        tasks[name] = asyncio.create_task(worker() if name == 'dispatch' else refresh())
+            kind = 'refresh' if name == 'refresh' else 'dispatch'
+            record(f"{kind}_worker", {"status": "failed"})
+            if kind == 'dispatch' and hasattr(application, 'monitoring'):
+                application.monitoring.recovery_due = True
+        tasks[name] = asyncio.create_task(refresh() if name == 'refresh' else dispatch(name))
         return tasks[name]
 
     try:
@@ -114,9 +123,12 @@ async def listen(application, client, *, sync_references=True, health=None, diag
         record('monitor_catch_up', discovery)
         if summarize:
             discovery['new_requests'] = len(alerts.request_states(application).keys() - before.keys())
-        startup_pending = True
         restart('dispatch')
         restart('refresh')
+        claims = getattr(application,'claims',None)
+        if claims:
+            for index in range(1, claims.limit):
+                restart(f'dispatch-{index}')
         if health:
             health.workers_started(application.codex, restart=restart, **tasks)
             if control:

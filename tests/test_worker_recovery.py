@@ -157,6 +157,9 @@ class WorkerRecovery(unittest.IsolatedAsyncioTestCase):
         self.telegram.history_page = page
 
         async def sleep(seconds):
+            if seconds < 30:
+                await asyncio.sleep(0)  # Keep the idle dispatchers polling.
+                return
             if seconds == 30 and not discovered.is_set():
                 await started.wait()
                 return
@@ -213,6 +216,11 @@ class WorkerRecovery(unittest.IsolatedAsyncioTestCase):
         report = await self.check()
         self.assertEqual((report['dispatch'], report['refresh']), ('active_turn', 'active'))
         self.assertTrue(refreshed.is_set())
+        # Recovery may outlast several watchdog intervals. Dispatchers waiting
+        # on startup are healthy without polling the queue.
+        await self.check()
+        report = await self.check()
+        self.assertNotIn('dispatch', report['worker_attention'])
 
     async def test_persistent_history_failure_escalates_without_a_worker_exit(self):
         passes = asyncio.Queue()
@@ -242,3 +250,95 @@ class WorkerRecovery(unittest.IsolatedAsyncioTestCase):
             self.assertEqual('refresh' in report['worker_attention'], bool(expected))
             if expected:
                 self.assertEqual(report['last_sync'], 100)
+
+    async def test_spare_dispatch_waits_for_startup_recovery(self):
+        from telegram_integration.contracts import RunResult, TurnObservation
+
+        async def lost(*args, on_turn_accepted, **kwargs):
+            await on_turn_accepted('known')
+            raise asyncio.CancelledError
+
+        await self.app.handle(dict(action='monitor_enable'))
+        await self.app.handle(dict(action='monitor_catch_up'))
+        self.codex.run = lost
+        with self.assertRaises(asyncio.CancelledError):
+            await self.app.handle(dict(action='dispatch_pending'))
+
+        async def allowed(folder):
+            return {10, 11}
+
+        self.telegram.allowed_groups = allowed
+        observing = asyncio.Event()
+        resume = asyncio.Event()
+        next_read = asyncio.Event()
+
+        async def observe(*args):
+            observing.set()
+            await resume.wait()
+            return TurnObservation('known', 'completed', RunResult('Done', 'Recovered', 'known'))
+
+        async def message(group, identity):
+            if group == 11:
+                next_read.set()
+            return await self.message(group, identity)
+
+        self.codex.observe_turn = observe
+        self.telegram.message = message
+        self.start()
+        await asyncio.wait_for(observing.wait(), 2)
+        await self.check()
+        self.assertFalse(next_read.is_set(), 'Pending request read before recovery completed')
+        resume.set()
+        await asyncio.wait_for(next_read.wait(), 2)
+
+    async def test_live_turn_does_not_mask_stalled_sibling_dispatch(self):
+        from telegram_integration.application import Application
+
+        (self.root/'parallelism.json').write_text('{"max_concurrent_tasks":2}')
+        await self.app.close()
+        self.app = Application(self.root/'db', self.root/'tasks', self.telegram,
+                               self.codex, self.catalog)
+        running = asyncio.Event()
+        stalled = asyncio.Event()
+        cancelled = asyncio.Event()
+        replaced = asyncio.Event()
+
+        async def hold(*args, on_turn_accepted, **kwargs):
+            owner = asyncio.current_task()
+            self.codex.active_turn = True
+            self.codex.turn_active_for = lambda worker: worker is owner
+            await on_turn_accepted('owned')
+            running.set()
+            await asyncio.Future()
+
+        async def allowed(folder):
+            return {10, 11}
+
+        async def message(group, identity):
+            if group == 11:
+                if stalled.is_set():
+                    replaced.set()
+                else:
+                    stalled.set()
+                    try:
+                        await asyncio.Future()
+                    finally:
+                        cancelled.set()
+            return await self.message(group, identity)
+
+        self.codex.run = hold
+        self.telegram.allowed_groups = allowed
+        self.telegram.message = message
+        self.start()
+        async with asyncio.timeout(2):
+            await running.wait()
+            await stalled.wait()
+            await self.check()
+            report = await self.check()
+            self.assertEqual((report['codex'], report['dispatch']), ('active', 'stalled'))
+            await asyncio.sleep(0)
+            self.assertTrue(cancelled.is_set())
+            await self.check()
+            await replaced.wait()
+            status = await self.app.handle(dict(action='monitor_status'))
+            self.assertEqual(status['requests'][0]['status'], 'running')

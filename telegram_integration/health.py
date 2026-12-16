@@ -1,6 +1,6 @@
 """Local listener observations. Reading health never starts an adapter."""
 import asyncio
-from contextlib import closing
+from contextlib import closing, contextmanager
 import fcntl
 import json
 import os
@@ -91,6 +91,13 @@ def read_health(local, *, now=None):
     for key in ('connection', 'authorization', 'dispatch', 'refresh', 'codex'):
         report[key] = data.get(key, 'unknown') if fresh and listener == 'running' else 'unknown'
     if fresh and listener == 'running':
+        # Keep individual states for supervision, but expose a single summary
+        # in the CLI and #health. A busy sibling must not hide a failed worker.
+        dispatch = [state for name, state in data.items() if name == 'dispatch' or name.startswith('dispatch-')]
+        for state in ('stalled', 'exited', 'active_turn'):
+            if state in dispatch:
+                report['dispatch'] = state
+                break
         report['worker_attention'] = data.get('worker_attention', [])
     if listener == 'stopped':
         report['connection'] = 'disconnected'
@@ -115,6 +122,7 @@ class ListenerHealth:
         self.sleep = sleep
         self.checked = asyncio.Event()
         self.workers = {}
+        self.waiting = set()
         self.restart = None
         self.activity_at = {}
         self.failures = {}
@@ -149,6 +157,16 @@ class ListenerHealth:
         self.codex = None
         self.check()
 
+    @contextmanager
+    def waiting_for_work(self, name):
+        """A spare dispatcher waiting for startup or a claim has no action to time out."""
+        self.waiting.add(name)
+        try:
+            yield
+        finally:
+            self.waiting.discard(name)
+            self.activity_at[name] = self.clock()
+
     def activity(self, name, *, success=True):
         if success:
             self.failures.pop(name, None)
@@ -172,13 +190,24 @@ class ListenerHealth:
                     self.workers[name] = self.restart(name)
                     self.activity_at[name] = self.clock()
 
+    def _owns_turn(self, name, task):
+        if not name.startswith('dispatch'):
+            return False
+        active_for = getattr(self.codex, 'turn_active_for', None)
+        if active_for is not None:
+            return active_for(task)
+        # Adapters exposing only one active turn support the primary worker.
+        return name == 'dispatch' and getattr(self.codex, 'active_turn', False)
+
     def check(self, *, periodic=False):
         self.data['checked_at'] = self.clock()
         self.data['codex'] = 'installed' if shutil.which('codex') else 'unavailable'
         for name, task in self.workers.items():
             if task.done():
                 status = 'exited'
-            elif name == 'dispatch' and getattr(self.codex, 'active_turn', False):
+            elif name in self.waiting:
+                status = 'active'
+            elif self._owns_turn(name, task):
                 status = 'active_turn'
                 self.activity(name)
                 self.data['codex'] = 'active'
@@ -189,7 +218,7 @@ class ListenerHealth:
             self.data[name] = status
             if periodic and status in ('stalled', 'exited'):
                 self.failures[name] = self.failures.get(name, 0) + 1
-        self.data['worker_attention'] = [name for name, count in self.failures.items() if count >= 2]
+        self.data['worker_attention'] = sorted({name.split('-')[0] for name, count in self.failures.items() if count >= 2})
         with tempfile.NamedTemporaryFile('w', dir=self.local, delete=False) as output:
             json.dump(self.data, output)
         os.replace(output.name, self.local / 'health.json')

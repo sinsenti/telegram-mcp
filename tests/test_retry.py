@@ -417,3 +417,26 @@ class RetryTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(status['requests'][0]['status'], 'blocked')
         await self.dispatch()
         self.assertEqual(len(self.starts), 2)
+
+    async def test_parallel_dispatch_cannot_steal_a_retry_during_validation(self):
+        import asyncio
+        await self.dispatch()
+        await self.command()
+        original = self.codex.observe_chat
+        validating, release = asyncio.Event(), asyncio.Event()
+
+        async def hold(chat, cwd):
+            if not validating.is_set():
+                validating.set()
+                await release.wait()
+            return await original(chat, cwd)
+        self.codex.observe_chat = hold
+        worker = asyncio.create_task(self.dispatch())
+        try:
+            await asyncio.wait_for(validating.wait(), 2)
+            await self.dispatch()
+            self.assertEqual(len(self.starts), 1)
+        finally:
+            release.set()
+            await worker
+        self.assertEqual(len(self.starts), 2)
