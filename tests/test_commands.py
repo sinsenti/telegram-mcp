@@ -69,6 +69,39 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
             await worker
         self.assertEqual((await self.app.handle({'action': 'dispatch_pending'}))['status'], 'idle')
 
+    async def test_deferred_steering_is_ignored_while_followups_wait(self):
+        started, finish = asyncio.Event(), asyncio.Event()
+        turns = []
+
+        async def run(chat, cwd, prompt, **kwargs):
+            turn = f'turn-{len(turns) + 1}'
+            turns.append((chat, turn))
+            await kwargs['on_turn_accepted'](turn)
+            started.set()
+            await finish.wait()
+            return RunResult('Done', 'Hello', turn)
+
+        self.codex.run = run
+        await self.app.handle(self.event(101, '#codex write a greeting'))
+        worker = asyncio.create_task(self.app.handle({'action': 'dispatch_pending'}))
+        try:
+            await asyncio.wait_for(started.wait(), 1)
+            steer = self.event(102, '#steer change the greeting', reply_to_id=101)
+            self.assertEqual((await asyncio.wait_for(self.app.handle(steer), 1))['status'], 'ignored')
+            self.assertFalse(any(reply == 102 for _, reply, _, _ in self.sent))
+            await self.app.handle(self.event(103, '#codex translate it'))
+            status = await self.app.handle({'action': 'monitor_status'})
+            self.assertEqual([(r['message_id'], r['status']) for r in status['requests']],
+                             [(101, 'running'), (103, 'pending')])
+            self.assertFalse(worker.done())
+        finally:
+            finish.set()
+            first = await worker
+        self.assertEqual(first['status'], 'finished', first)
+        second = await self.app.handle({'action': 'dispatch_pending'})
+        self.assertEqual(second['status'], 'finished', second)
+        self.assertEqual(turns, [(first['chat_id'], 'turn-1'), (first['chat_id'], 'turn-2')])
+
     async def test_catchup_and_live_queries_share_durable_reply_identity(self):
         queries = [self.event(m, '#help', kind='history_message') for m in (101, 102)]
         await self.app.handle(dict(queries[0], kind='new_message'))

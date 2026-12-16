@@ -11,9 +11,23 @@ class Outgoing:
     def __init__(self, app):
         self.app=app
         app.db.execute('CREATE TABLE IF NOT EXISTS outgoing_operations (id TEXT PRIMARY KEY, data TEXT NOT NULL)')
+        # Recover which generated messages are task results from the existing
+        # journal, including deliveries confirmed before context filtering.
+        app.db.execute("""
+            CREATE INDEX IF NOT EXISTS delivered_results ON outgoing_operations(
+                json_extract(data,'$.group_id'), CAST(json_extract(data,'$.message_id') AS INTEGER)
+            ) WHERE id GLOB 'task:*:run:*'
+        """)
         # Old uncertain rows have no payload/random ID and must continue blocking.
         if hasattr(app.telegram,'set_outgoing_observer'):
             app.telegram.set_outgoing_observer(self.acknowledge)
+
+    def is_result(self, group, message):
+        return self.app.db.execute("""
+            SELECT 1 FROM outgoing_operations WHERE id GLOB 'task:*:run:*'
+            AND json_extract(data,'$.group_id')=?
+            AND CAST(json_extract(data,'$.message_id') AS INTEGER)=?
+        """, (group, message)).fetchone() is not None
 
     def acknowledge(self, random_id, message_id):
         app=self.app
@@ -53,7 +67,10 @@ class Outgoing:
                 app.db.execute('INSERT INTO outgoing_operations VALUES (?,?)',(identity,json.dumps(operation)))
                 app.db.execute('INSERT INTO generated_sends VALUES (?,?,?)',(identity,group,'pending'))
         group=operation['group_id']; args=list(operation['args']); kind=operation['kind']
-        await app._access(group)
+        if app.control.is_group(group) or identity.startswith('control:'):
+            await app.control.require_access(group)
+        else:
+            await app._access(group)
         if operation.get('account_id') is not None and await app.telegram.self_id()!=operation['account_id']:
             raise Blocked('Outgoing operation belongs to a different Telegram account')
         if kind=='document':
