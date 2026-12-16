@@ -67,6 +67,18 @@ class ControlGroupTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('#codex', self.sent[-1][1])
         self.assertNotIn('#link', self.sent[-1][1])
 
+    async def test_missing_folder_verification_updates_local_status(self):
+        await self.setup_control()
+
+        async def offline(folder):
+            raise TimeoutError()
+
+        self.telegram.allowed_groups = offline
+        await self.app.handle(dict(action='monitor_refresh'))
+        status = await self.app.handle(dict(action='monitor_status'))
+        self.assertEqual(status['control_group']['status'], 'blocked')
+        self.assertFalse(self.sent)
+
     async def test_reserved_group_cannot_route_link_or_run_tasks(self):
         await self.setup_control()
         await self.app.handle(dict(action='monitor_enable'))

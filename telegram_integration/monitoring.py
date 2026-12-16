@@ -106,7 +106,11 @@ class Monitoring:
                 raise Blocked('Monitoring state belongs to a different Telegram account; use its original session')
             with app.db:
                 app.db.execute("INSERT OR REPLACE INTO settings VALUES ('monitor_account',?)",(str(account),))
-            groups=await app.telegram.allowed_groups(int(folder[0]))
+            try:
+                groups=await app.telegram.allowed_groups(int(folder[0]))
+            except Exception:
+                app.control.mark_unverified()
+                raise
             known={row[0] for row in app.db.execute('SELECT group_id FROM monitoring_groups')}
             known.update(json.loads(row[0])['group_id'] for row in app.db.execute('SELECT data FROM tasks'))
             for group in known-groups:

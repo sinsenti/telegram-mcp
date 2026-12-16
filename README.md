@@ -44,6 +44,15 @@ uv run --locked telegram-codex command '{"action":"status","task_id":"returned-t
 uv run --locked telegram-codex command '{"action":"followup","task_id":"returned-task-id","message_id":43}'
 ```
 
+To reserve a private, owner-only group for Codex Control, add a dedicated group to the selected folder and designate its numeric ID before enabling monitoring. Replace the example ID with your own. The group must have no project assignment or tasks.
+
+```sh
+uv run --locked telegram-codex command '{"action":"configure_control","group_id":-1001234567891}'
+uv run --locked telegram-codex command '{"action":"monitor_status"}'
+```
+
+The `control_group` field shows the last observed verification result. A rename keeps the same destination. If access or sole membership cannot be verified, control messages are withheld. Restore folder membership and privacy, then run `monitor_refresh` to recheck. Task requests and chat links are disabled in this group.
+
 Use numeric Telegram marked group IDs (`-100…` for channels/megagroups, negative IDs for basic groups). Run from this repository or supply `--root /absolute/path/to/telegram-mcp` before the mode. `destination=test` explicitly selects the ignored local test workspace. Use `destination=project` for real work: an exact unique group-name match selects an existing Codex project, while absent or ambiguous matches return numbered project choices. No unresolved project falls back to the test destination. Task inputs and results stay under `<repository>/.local/tasks/<task-id>`; routed Codex work runs in the selected project’s working directory. See [project routing](docs/project-routing.md) for assignment commands and placement checks.
 
 [Manual context selection](docs/manual-context.md) supports message links, a message with its replies, complete available topic history, and text search with explicit result choices. Long text is preserved with paginated presentation. [Attachment handling](docs/attachments.md) preserves originals and gives Codex usable text, image, PDF, Word, and spreadsheet inputs. Missing required input or failed interpretation blocks completion; unsupported files remain preserved and require an explicit exclusion when their contents are unnecessary. URL previews remain selected text.

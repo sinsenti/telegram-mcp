@@ -54,6 +54,13 @@ class ControlGroup:
         if self.is_group(group):
             raise Blocked('Codex Control is reserved for operations')
 
+    def mark_unverified(self):
+        setting = self._setting()
+        reason = 'Check Codex folder access and private owner-only membership for Codex Control'
+        if setting and setting['status'] != 'blocked':
+            self._save(dict(setting, status='blocked', reason=reason))
+        return reason
+
     async def require_access(self, group):
         setting = self._setting()
         if not setting or setting['group_id'] != group:
@@ -65,10 +72,10 @@ class ControlGroup:
                         and await self.app.telegram.owner_only(group, owner) is True)
         except Exception:
             verified = False
+        if not self.is_group(group):
+            raise Blocked('The designated Codex Control group changed')
         if not verified:
-            reason = 'Check Codex folder access and private owner-only membership for Codex Control'
-            self._save(dict(setting, status='blocked', reason=reason))
-            raise Blocked(reason)
+            raise Blocked(self.mark_unverified())
         if setting['status'] != 'verified':
             self._save(dict(group_id=group, account_id=owner, status='verified'))
 
