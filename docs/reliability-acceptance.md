@@ -294,3 +294,19 @@ timeout. The regular listener stayed stopped.
 This read-only run had zero turns and zero deliveries. It did not measure
 production disconnect detection, wake from an idle backoff, queued work,
 interrupted delivery or an outage longer than two minutes.
+
+### Desktop window close and reopen at `e919049`
+
+Ubuntu registered the Codex URL handler under the ChatGPT launcher. The
+window's process ran the bundled Codex executable separately from Orca.
+With T1 in progress, the window was closed through the window manager.
+It disappeared from the window list while the desktop process and its
+Codex child stayed alive. The independent CLI completed T1 while the
+window was absent. Launching the app again restored the window in the
+same process before T2 started.
+
+A fresh CLI process resumed the same disposable chat C1. The second input
+included the first answer, and a final history read verified both turns
+completed exactly once. Two loopback provider requests, zero Telegram
+deliveries, no retry. This verified window closure only. A full app quit
+and visibility of the chat in the Desktop UI remain unverified.
