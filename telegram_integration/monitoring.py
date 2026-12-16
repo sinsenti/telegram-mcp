@@ -113,13 +113,7 @@ class Monitoring:
             except Exception:
                 app.control.mark_unverified()
                 raise
-            known={row[0] for row in app.db.execute('SELECT group_id FROM monitoring_groups')}
-            known.update(json.loads(row[0])['group_id'] for row in app.db.execute('SELECT data FROM tasks'))
-            for group in known-groups:
-                await app.folder_access.revoke(group,interrupt=False)
-            # Gate every removed group before awaiting any remote interruption.
-            for group in known-groups:
-                await app.folder_access.interrupt_group(group)
+            await app.folder_access.revoke_removed(groups)
             control = app.control.status().get("group_id")
             if control is not None:
                 if control in groups:
@@ -289,6 +283,17 @@ class Monitoring:
         for sequence,data in rows:
             await self.notify_blocker(sequence,json.loads(data))
 
+    async def read_trigger(self, group, message, expected_topic):
+        try:
+            trigger=await self.app._read(group,message)
+        except MissingMessage:
+            return None
+        if not MARKER.search(trigger.text):
+            return None
+        if expected_topic is not None and trigger.topic_id!=expected_topic:
+            raise Blocked('Telegram request moved to a different topic')
+        return trigger
+
     async def dispatch(self):
         app=self.app
         await self.reconcile_blockers()
@@ -307,19 +312,16 @@ class Monitoring:
         sequence,group,message,data=row
         event=json.loads(data)
         try:
-            await app._access(group)
-            trigger=await app._read(group,message)
-        except MissingMessage:
-            with app.db:
-                app.db.execute("UPDATE trigger_requests SET status='cancelled' WHERE sequence=? AND status='pending'",(sequence,))
-            return {'status':'cancelled'}
+            trigger=await self.read_trigger(group,message,event.get('source_topic_id',event.get('topic_id')))
+        except OSError:
+            return {'status':'pending','reason':'Telegram read unavailable. Retrying the original request.'}
         except Exception as error:
             event['outcome']={'status':'blocked','reason':str(error)}
             with app.db:
                 app.db.execute("UPDATE trigger_requests SET status='blocked',data=? WHERE sequence=? AND status='pending'",(json.dumps(event),sequence))
             await self.notify_blocker(sequence,event)
             return event['outcome']
-        if not MARKER.search(trigger.text):
+        if trigger is None:
             with app.db: app.db.execute("UPDATE trigger_requests SET status='cancelled' WHERE sequence=? AND status='pending'",(sequence,))
             return {'status':'cancelled'}
         pause = await check_codex(app)
@@ -329,12 +331,21 @@ class Monitoring:
             claimed=app.db.execute("UPDATE trigger_requests SET status='running',data=? WHERE sequence=? AND status='pending'",(json.dumps(event),sequence)).rowcount
         if not claimed: return {'status':'busy'}
         try:
-            outcome=await app._handle(dict(action='task',group_id=group,message_id=message,scope='topic',destination='project',context_upper_bound=message,request_sequence=sequence))
+            outcome=await app._handle(dict(action='task',group_id=group,message_id=message,scope='topic',destination='project',context_upper_bound=message,request_sequence=sequence,source_topic_id=trigger.topic_id))
+        except (ConnectionError, TimeoutError) as error:
+            # Only an unbound claim precedes every external task effect.
+            with app.db:
+                released=app.db.execute(
+                    "UPDATE trigger_requests SET status='pending' WHERE sequence=? AND status='running' AND json_extract(data,'$.task_id') IS NULL",
+                    (sequence,)).rowcount
+            if released:
+                return {'status':'pending','reason':'Telegram read unavailable. Retrying the original request.'}
+            outcome={'status':'blocked','reason':str(error)}
         except Exception as error:
             outcome={'status':'blocked','reason':str(error)}
         event=json.loads(app.db.execute('SELECT data FROM trigger_requests WHERE sequence=?',(sequence,)).fetchone()[0])
         event['outcome']=outcome
-        status='finished' if outcome.get('status')=='finished' else 'blocked'
+        status=outcome['status'] if outcome.get('status') in ('finished','cancelled') else 'blocked'
         if event.get('task_id'):
             task=app._task(event['task_id'])
             if task.get('status')=='blocked' and task.get('phase') in ('creating_chat','executing'):

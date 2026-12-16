@@ -10,18 +10,19 @@ from .catalog import CodexProjectCatalog
 from .codex import CodexAppServer
 from .diagnostics import Diagnostics
 from .telegram import TelethonAdapter
+from .reconnection import TelegramConnection, watch_connectivity
 from .health import ListenerHealth
 
 async def deliver(application, event, account_id, kind='new_message'):
     message=event.message
     return await application.handle({'action':'telegram_event','kind':kind,
         'account_id':account_id,'group_id':event.chat_id,'message_id':message.id,
-        'sender_id':message.sender_id,'text':message.raw_text or '',
+        'topic_id':TelethonAdapter.topic_id(message),'sender_id':message.sender_id,'text':message.raw_text or '',
         'created_at':message.date.isoformat() if getattr(message,'date',None) else None,
         'edited':bool(getattr(message,'edit_date',None)),
         'forwarded':bool(getattr(message,'fwd_from',None))})
 
-async def listen(application, client, *, sync_references=True, health=None, diagnostics=None):
+async def listen(application, client, *, sync_references=True, health=None, diagnostics=None, connection=None):
     record = diagnostics.record if diagnostics is not None else lambda *_: None
     account=await application.telegram.self_id()
     ready=asyncio.Event()
@@ -64,10 +65,12 @@ async def listen(application, client, *, sync_references=True, health=None, diag
     try:
         outcome=await application.handle({'action':'monitor_enable'})
         record('monitor_enable', outcome)
+        if outcome.get('transient'): raise ConnectionError()
         if outcome['status']!='monitoring':
             raise ValueError('Monitoring activation failed; inspect status before retrying')
         ready.set()
         await client.catch_up()
+        if connection: connection.synchronized()
         record('monitor_catch_up', await catch_up())
         record('recover', await application.handle({'action':'recover'}))
         tasks=[asyncio.create_task(worker()),asyncio.create_task(refresh())]
@@ -82,7 +85,7 @@ async def listen(application, client, *, sync_references=True, health=None, diag
         client.remove_event_handler(receive)
         client.remove_event_handler(edited)
 
-async def run(args):
+async def run(args, *, connection=None):
     local=Path(args.state_directory).resolve()
     local.mkdir(mode=0o700,parents=True,exist_ok=True)
     with (local/'listener.lock').open('w') as ownership:
@@ -90,27 +93,29 @@ async def run(args):
             fcntl.flock(ownership,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError:
             raise ValueError('A listener already owns this state directory')
-        client=TelegramClient(str(local/'telegram'),int(os.environ['TELEGRAM_API_ID']),os.environ['TELEGRAM_API_HASH'])
         health=ListenerHealth(local)
-        watcher=asyncio.create_task(health.watch())
-        application=None
-        try:
-            await client.connect()
-            authorized=await client.is_user_authorized()
-            health.connection(True,authorized)
-            if not authorized:
-                raise ValueError('Connect the Telegram account interactively before starting the listener')
+        diagnostics=Diagnostics(local, debug=getattr(args, 'debug', False))
+        watchers=[asyncio.create_task(health.watch())]
+        if connection is None:
+            connection=TelegramConnection(lambda: TelegramClient(
+                str(local/'telegram'),int(os.environ['TELEGRAM_API_ID']),os.environ['TELEGRAM_API_HASH'],
+                auto_reconnect=False))
+            watchers.append(asyncio.create_task(watch_connectivity(connection.network_restored)))
+        async def serve(client):
             application=Application(local/'state.sqlite',local/'tasks',TelethonAdapter(client),CodexAppServer(),catalog=CodexProjectCatalog())
-            if args.folder_id is not None:
-                result=await application.handle({'action':'configure','folder_id':args.folder_id})
-                if result['status']!='configured': raise ValueError(result.get('reason','Folder setup failed'))
-            diagnostics = Diagnostics(local, debug=getattr(args, 'debug', False))
-            await listen(application,client,sync_references=args.sync_references,health=health,diagnostics=diagnostics)
+            try:
+                if args.folder_id is not None:
+                    result=await application.handle({'action':'configure','folder_id':args.folder_id})
+                    if result.get('transient'): raise ConnectionError()
+                    if result['status']!='configured': raise ValueError(result.get('reason','Folder setup failed'))
+                await listen(application,client,sync_references=args.sync_references,connection=connection,health=health,diagnostics=diagnostics)
+            finally:
+                await application.close()
+        try:
+            await connection.run(serve, health)
         finally:
-            watcher.cancel()
-            await asyncio.gather(watcher,return_exceptions=True)
-            if application: await application.close()
-            await client.disconnect()
+            for watcher in watchers: watcher.cancel()
+            await asyncio.gather(*watchers,return_exceptions=True)
 
 def main():
     parser=argparse.ArgumentParser(description='Enable local Telegram monitoring and execute fresh #codex requests')
