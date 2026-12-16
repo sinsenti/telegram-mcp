@@ -36,9 +36,18 @@ class Monitoring:
             CREATE TABLE IF NOT EXISTS generated_sends (id TEXT PRIMARY KEY, group_id INTEGER, status TEXT);
         ''')
 
+    def ready_owner(self, group):
+        row = self.app.db.execute("""
+            SELECT value FROM settings WHERE key='monitor_account'
+            AND EXISTS (SELECT 1 FROM monitoring_groups WHERE group_id=? AND status='ready')
+        """, (group,)).fetchone()
+        if not row:
+            raise Blocked('Monitoring is not ready for this group')
+        return int(row[0])
+
     def remember_control(self, group, message, *, commit=True):
         with self.app.db if commit else nullcontext():
-            self.app.db.execute('INSERT OR IGNORE INTO control_messages VALUES (?,?)', (group, message))
+            return self.app.db.execute('INSERT OR IGNORE INTO control_messages VALUES (?,?)', (group, message)).rowcount == 1
 
     def is_control(self, group, message):
         return self.app.db.execute('SELECT 1 FROM control_messages WHERE group_id=? AND message_id=?',
@@ -228,6 +237,7 @@ class Monitoring:
                 await app._access(group)
             account=app.db.execute("SELECT value FROM settings WHERE key='monitor_account'").fetchone()
             activation=app.db.execute('SELECT cutoff,status FROM monitoring_groups WHERE group_id=?',(group,)).fetchone()
+            command=commands.command_name(c.get('text',''))
             reason=None
             disposition=AdmissionDisposition.IGNORED
             if account and activation and activation[1] in ('readiness_pending','readiness_uncertain'):
@@ -240,17 +250,23 @@ class Monitoring:
             elif c.get('sender_id')!=int(account[0]) or c.get('account_id')!=int(account[0]): reason='Request is not authored by the connected user'
             elif message<=activation[0]: reason='Message predates readiness'
             elif self.generated(group, message): reason='Integration-generated message'
+            elif command in commands.REVIEWS:
+                if app.outgoing.possible_echo(group, c['text']):
+                    reason = 'Possible generated decision'
             elif app.db.execute("SELECT 1 FROM generated_sends WHERE group_id=? AND status!='confirmed'",(group,)).fetchone():
                 disposition=AdmissionDisposition.HELD
                 reason='Unresolved integration send; waiting for reconciliation'
                 # Recover outstanding operations before classifying a possible
                 # generated echo. Only acknowledged identities release the hold.
-                if commands.command_name(c.get('text','')) == '#retry':
+                if command == '#retry':
                     self.recovery_due = True
-            command=commands.command_name(c.get('text',''))
             if command:
-                self.remember_control(group, message, commit=commit)
+                fresh = self.remember_control(group, message, commit=commit)
             marker=not command and not app.control.is_group(group) and bool(MARKER.search(c.get('text','')))
+            if command in commands.REVIEWS:
+                if not fresh or reason or replay or not commit or c.get('kind') != 'new_message':
+                    return {'status': 'ignored'}
+                return app.reviews.receive(c)
             if marker and self.is_control(group, message):
                 reason = 'Previously observed operational message'
             if reason:

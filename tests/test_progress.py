@@ -36,10 +36,51 @@ class ProgressTests(unittest.IsolatedAsyncioTestCase):
         await self.app.handle({'action': 'monitor_enable'})
         self.telegram.send_text = self.telegram.send_document = result
 
-    async def restart(self):
+    async def test_cli_opt_out_keeps_stage_only_progress_and_final_files(self):
+        import asyncio
+        import io
+        import json
+        import os
+        from contextlib import redirect_stdout
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+        from telegram_integration import cli
+        from telegram_integration.contracts import RunResult
+
+        async def run(*args, on_turn_accepted, on_commentary=None, **kwargs):
+            await on_turn_accepted('owned')
+            if on_commentary:
+                await on_commentary('owned', 'Private project details')
+                # Give the receipt worker an opportunity to publish before completion.
+                await asyncio.sleep(0.05)
+            return RunResult('Done', 'Hello', 'owned')
+
+        self.codex.run = run
+        await self.event(topic_id=2)
+        await self.app.close()
+        local = self.root / '.local'
+        local.mkdir()
+        (self.root / 'db').rename(local / 'state.sqlite')
+        output = io.StringIO()
+        client = AsyncMock()
+        client.is_user_authorized.return_value = True
+        with (patch.dict(os.environ, dict(TELEGRAM_API_ID='1', TELEGRAM_API_HASH='fixture',
+                                         TELEGRAM_LIVE_PREVIEW='0'), clear=True),
+              patch.object(cli, 'TelegramClient', return_value=client),
+              patch.object(cli, 'TelethonAdapter', return_value=self.telegram),
+              patch.object(cli, 'CodexAppServer', return_value=self.codex),
+              patch.object(cli, 'CodexProjectCatalog', return_value=self.catalog),
+              redirect_stdout(output)):
+            await cli.run(SimpleNamespace(root=self.root, mode='command', command='{"action":"dispatch_pending"}'))
+        self.assertEqual(json.loads(output.getvalue())['status'], 'finished')
+        self.assertFalse(any('\n' in text for _, _, text in self.edits))
+        self.assertTrue(any('Running' in text for _, _, text in self.edits))
+        self.assertEqual((len(self.sent), len(self.results)), (1, 2))
+
+    async def restart(self, *, live_preview=True):
         await self.app.close()
         self.app = Application(self.root/'db', self.root/'tasks', self.telegram,
-                               self.codex, catalog=self.catalog)
+                               self.codex, catalog=self.catalog, live_preview=live_preview)
         await self.app.handle({'action': 'monitor_enable'})
 
     async def test_second_client_cannot_replace_live_turn_preview(self):
@@ -72,6 +113,7 @@ class ProgressTests(unittest.IsolatedAsyncioTestCase):
     async def test_latest_commentary_edits_one_receipt_and_stays_out_of_followup(self):
         from pathlib import Path
         from telegram_integration.contracts import Context, RunResult
+        await self.restart(live_preview=True)
         callbacks = []
         prompts = []
 
@@ -83,6 +125,7 @@ class ProgressTests(unittest.IsolatedAsyncioTestCase):
                 await on_commentary('other', 'Wrong turn')
                 await on_commentary(turn, 'Reading the examples.')
                 await on_commentary(turn, 'Checking the totals.')
+                await self.app.handle({'action': 'monitor_refresh'})
             else:
                 await callbacks[0]('turn-1', 'Late update')
             callbacks.append(on_commentary)
@@ -94,7 +137,7 @@ class ProgressTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result['status'], 'finished', result)
         previews = [text for _, _, text in self.edits if '\n' in text]
         self.assertEqual([text.split('\n', 1)[1] for text in previews],
-                         ['Reading the examples.', 'Checking the totals.'])
+                         ['Checking the totals.'])
         self.assertEqual({mid for _, mid, _ in self.edits}, {501})
         self.assertEqual((len(self.sent), len(self.results)), (1, 2))
         terminal = self.edits[-1]
@@ -106,41 +149,68 @@ class ProgressTests(unittest.IsolatedAsyncioTestCase):
             return Context((Message(10, 501, previews[-1], topic_id=2, reply_to_id=101),
                             Message(10, 701, '#codex revise', topic_id=2)))
 
-        await self.restart()
+        await self.restart(live_preview=True)
         self.telegram.context = history
         await self.event(701, topic_id=2)
         result = await self.app.handle({'action': 'dispatch_pending'})
         self.assertEqual(result['status'], 'finished', result)
         self.assertNotIn('Checking the totals.', (Path(result['folder']) / 'input-2.txt').read_text())
         self.assertNotIn('Checking the totals.', prompts[-1])
+        self.assertNotIn(previews[-1], prompts[-1])
         self.assertNotIn('Late update', str(self.edits))
 
-    async def test_unsafe_commentary_falls_back_to_verified_stage(self):
+    async def test_default_preserves_free_form_technical_commentary(self):
         from telegram_integration.contracts import RunResult
-        stages = []
+        update = ('  Проверяю **авторизацию** в `src/认证.py` — ошибка `TokenError` 🔎\n'
+                  '```python\n    config = {"password": None}\n```\n'
+                  'المسار: /tmp/example.txt — #codex\n')
 
         async def run(*args, on_turn_accepted, on_commentary, **kwargs):
             await on_turn_accepted('owned')
-            for update in ('{"status":"completed"', '"markdown": "summary"', 'Reading /private/path',
-                           'C:\\Users\\private', 'Traceback (most recent call last)',
-                           'RuntimeError: private', 'Bearer abc', 'TOKEN=abc', 'My password is abc',
-                           'Access key sk-abcdefg', '```sh\nls -la', 'user@example.org', 'a' * 4096):
-                await on_commentary('owned', 'Preparing the summary.')
-                await on_commentary('owned', update)
-                stages.append(self.edits[-1][2])
+            await on_commentary('owned', update)
+            await self.app.handle({'action': 'monitor_refresh'})
             return RunResult('Done', 'Hello', 'owned')
 
         self.codex.run = run
         await self.event(topic_id=2)
         result = await self.app.handle({'action': 'dispatch_pending'})
         self.assertEqual(result['status'], 'finished', result)
-        for stage in stages:
-            self.assertRegex(stage, r'^Running · \d+s$')
-        self.assertEqual({text.split('\n')[1] for _, _, text in self.edits if '\n' in text},
-                         {'Preparing the summary.'})
+        self.assertEqual([(group, mid, text.partition('\n')[2]) for group, mid, text in self.edits
+                          if '\n' in text], [(10, 501, update)])
+        self.assertIn('Finished', self.edits[-1][2])
+        self.assertEqual((len(self.sent), len(self.results)), (1, 2))
+
+    async def test_long_unicode_preview_fits_one_edit_without_repeated_truncation(self):
+        from unittest.mock import patch
+        from telegram_integration.contracts import RunResult
+        now = [1000]
+
+        async def run(*args, on_turn_accepted, on_commentary, **kwargs):
+            await on_turn_accepted('owned')
+            await on_commentary('owned', '🔎' * 3000)
+            await self.app.handle({'action': 'monitor_refresh'})
+            now[0] += 6
+            await self.app.handle({'action': 'monitor_refresh'})
+            now[0] += 54
+            await self.app.handle({'action': 'monitor_refresh'})
+            return RunResult('Done', 'Hello', 'owned')
+
+        self.codex.run = run
+        with patch('time.time', lambda: now[0]):
+            await self.event(topic_id=2)
+            result = await self.app.handle({'action': 'dispatch_pending'})
+        self.assertEqual(result['status'], 'finished', result)
+        previews = [text for _, _, text in self.edits if '\n' in text]
+        self.assertEqual(len(previews), 2)
+        for text in previews:
+            self.assertLessEqual(len(text.encode('utf-16-le')), 8000)
+            self.assertRegex(text, r'^Running · [^\n]+\n🔎{1900,}…$')
+        self.assertIn('Finished', self.edits[-1][2])
+        self.assertEqual((len(self.sent), len(self.results)), (1, 2))
 
     async def test_reconnect_edits_only_latest_complete_update_on_existing_receipt(self):
         from telegram_integration.contracts import RunResult
+        await self.restart(live_preview=True)
         edit = self.telegram.edit_progress
 
         async def offline(*args):
@@ -150,6 +220,7 @@ class ProgressTests(unittest.IsolatedAsyncioTestCase):
             await on_turn_accepted('owned')
             self.telegram.edit_progress = offline
             await on_commentary('owned', 'Reading the examples.')
+            await self.app.handle({'action': 'monitor_refresh'})
             await on_commentary('owned', 'Checking the totals.')
             self.telegram.edit_progress = edit
             await self.app.handle({'action': 'monitor_enable'})
@@ -164,6 +235,7 @@ class ProgressTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('Finished', self.edits[-1][2])
 
     async def test_commentary_shows_current_elapsed_time_and_survives_minute_tick(self):
+        await self.restart(live_preview=True)
         from unittest.mock import patch
         from telegram_integration.contracts import RunResult
         now = [1000]
@@ -172,6 +244,7 @@ class ProgressTests(unittest.IsolatedAsyncioTestCase):
             await on_turn_accepted('owned')
             now[0] += 17
             await on_commentary('owned', 'Checking the totals.')
+            await self.app.handle({'action': 'monitor_refresh'})
             now[0] += 60
             await self.app.handle({'action': 'monitor_refresh'})
             return RunResult('Done', 'Hello', 'owned')
@@ -182,6 +255,46 @@ class ProgressTests(unittest.IsolatedAsyncioTestCase):
             await self.app.handle({'action': 'dispatch_pending'})
         self.assertEqual([text for _, _, text in self.edits if '\n' in text],
                          ['Running · 17s\nChecking the totals.', 'Running · 1m 17s\nChecking the totals.'])
+
+    async def test_burst_flushes_latest_after_five_seconds_without_polling(self):
+        import asyncio
+        from unittest.mock import patch
+        from telegram_integration.contracts import RunResult
+        await self.restart(live_preview=True)
+        loop = asyncio.get_running_loop()
+        clock = loop.time
+        elapsed = [0]
+        previews = asyncio.Queue()
+        edit = self.telegram.edit_progress
+
+        async def observe(group, message, text):
+            await edit(group, message, text)
+            if '\n' in text:
+                previews.put_nowait(text)
+
+        async def run(*args, on_turn_accepted, on_commentary, **kwargs):
+            await on_turn_accepted('owned')
+            await on_commentary('owned', 'Reading the inputs.')
+            await asyncio.wait_for(previews.get(), 1)
+            for second, text in [(1, 'Making changes.'), (4, 'Running tests.')]:
+                elapsed[0] = second
+                await on_commentary('owned', text)
+                await self.app.handle({'action': 'monitor_refresh'})
+            elapsed[0] = 5
+            await asyncio.wait_for(previews.get(), 1)
+            return RunResult('Done', 'Hello', 'owned')
+
+        self.telegram.edit_progress = observe
+        self.codex.run = run
+        with (patch.object(loop, 'time', lambda: clock() + elapsed[0]),
+              patch('time.time', lambda: 1000 + elapsed[0]),
+              patch.object(loop, 'slow_callback_duration', 10)):
+            await self.event(topic_id=2)
+            result = await self.app.handle({'action': 'dispatch_pending'})
+        self.assertEqual(result['status'], 'finished', result)
+        self.assertEqual([text for _, _, text in self.edits if '\n' in text],
+                         ['Running · 0s\nReading the inputs.', 'Running · 5s\nRunning tests.'])
+        self.assertIn('Finished', self.edits[-1][2])
 
     async def test_admission_survives_duplicate_and_restart_and_positions_advance(self):
         await self.event(topic_id=2)
@@ -285,6 +398,43 @@ class ProgressTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((len(self.sent), len(self.results), len(self.codex.runs)), (1, 3, 1))
         self.assertIn('Finished', self.edits[-1][2])
 
+    async def test_flood_wait_survives_stages_reconnect_and_restart_but_not_block_results(self):
+        from telethon.errors import FloodWaitError
+        from unittest.mock import patch
+        from telegram_integration.contracts import RunResult
+        await self.restart(live_preview=True)
+        edit = self.telegram.edit_progress
+        now = [1000]
+        attempts = []
+
+        async def limited(group, message, text):
+            attempts.append((now[0], message, text))
+            if '\n' in text:
+                raise FloodWaitError(request=None, capture=95)
+            await edit(group, message, text)
+
+        async def run(*args, on_turn_accepted, on_commentary, **kwargs):
+            await on_turn_accepted('owned')
+            await on_commentary('owned', 'Checking the totals.')
+            await self.app.handle({'action': 'monitor_refresh'})
+            now[0] += 2
+            await self.app.handle({'action': 'monitor_enable'})
+            return RunResult('Done', 'Hello', 'owned')
+
+        self.telegram.edit_progress = limited
+        self.codex.run = run
+        with patch('time.time', lambda: now[0]):
+            await self.event(topic_id=2)
+            await self.app.handle({'action': 'dispatch_pending'})
+            self.assertEqual(len(self.results), 2)
+            now[0] += 92
+            await self.restart()
+            self.assertEqual(attempts[-1], (1000, 501, 'Running · 0s\nChecking the totals.'))
+            now[0] += 1
+            await self.app.handle({'action': 'monitor_refresh'})
+        self.assertEqual(attempts[-1], (1095, 501, 'Finished · 2s'))
+        self.assertEqual((len(self.sent), len(self.results)), (1, 2))
+
     async def test_transient_terminal_edit_retries_on_restart_without_polling_storm(self):
         edit = self.telegram.edit_progress
 
@@ -326,6 +476,50 @@ class ProgressTests(unittest.IsolatedAsyncioTestCase):
         groups.add(10)
         await self.restart()
         self.assertEqual(self.edits, [])
+
+    async def test_inflight_preview_finishes_before_cleanup_but_not_before_results(self):
+        import asyncio
+        from telegram_integration.contracts import RunResult
+        await self.restart(live_preview=True)
+        started = asyncio.Event()
+        delivered = asyncio.Event()
+        release = asyncio.Event()
+        edit = self.telegram.edit_progress
+        send = self.telegram.send_document
+
+        async def slow(group, message, text):
+            if '\n' in text:
+                started.set()
+                await release.wait()
+            await edit(group, message, text)
+
+        async def document(*args):
+            result = await send(*args)
+            delivered.set()
+            return result
+
+        async def run(*args, on_turn_accepted, on_commentary, **kwargs):
+            await on_turn_accepted('owned')
+            await on_commentary('owned', 'Reading the inputs.')
+            await started.wait()
+            await on_commentary('owned', 'Making changes.')
+            return RunResult('Done', 'Hello', 'owned')
+
+        self.telegram.edit_progress = slow
+        self.telegram.send_document = document
+        self.codex.run = run
+        await self.event(topic_id=2)
+        task = asyncio.create_task(self.app.handle({'action': 'dispatch_pending'}))
+        try:
+            await asyncio.wait_for(delivered.wait(), 2)
+            await asyncio.sleep(0)
+        finally:
+            release.set()
+            await task
+        self.assertEqual(len(self.results), 2)
+        self.assertEqual([text.split('\n')[1] for _, _, text in self.edits if '\n' in text],
+                         ['Reading the inputs.'])
+        self.assertIn('Finished', self.edits[-1][2])
 
     async def test_slow_progress_cannot_overwrite_completion_or_hold_up_delivery(self):
         import asyncio
@@ -533,6 +727,34 @@ class ProgressTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('Running · 1m 00s', [text for _, _, text in self.edits])
 
 
+    async def test_initial_flood_rejection_retries_same_identity_only_after_deadline(self):
+        from telethon.errors import FloodWaitError
+        from unittest.mock import patch
+        now = [1000]
+        attempts = []
+        send = self.telegram.send_progress
+
+        async def limited(group, source, text, topic, *, random_id, before_rpc):
+            before_rpc()
+            attempts.append((now[0], random_id))
+            if len(attempts) == 1:
+                raise FloodWaitError(request=None, capture=15)
+            return await send(group, source, text, topic, random_id=random_id)
+
+        self.telegram.send_progress = limited
+        with patch('time.time', lambda: now[0]):
+            await self.event(topic_id=2)
+            now[0] += 14
+            await self.restart()
+            self.assertEqual(len(attempts), 1)
+            now[0] += 1
+            await self.app.handle({'action': 'monitor_refresh'})
+            await self.app.handle({'action': 'dispatch_pending'})
+        identity = attempts[0][1]
+        self.assertEqual(attempts, [(1000, identity), (1015, identity)])
+        self.assertEqual((len(self.sent), len(self.results)), (1, 2))
+        self.assertIn('Finished', self.edits[-1][2])
+
     async def test_pre_rpc_failure_restores_receipt_with_original_identity(self):
         ids = []
         send = self.telegram.send_progress
@@ -552,6 +774,41 @@ class ProgressTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ProgressAdapterTests(unittest.IsolatedAsyncioTestCase):
+    async def test_progress_exposes_even_short_flood_waits_without_changing_normal_sends(self):
+        from unittest.mock import patch
+        from telegram_integration.progress_client import TelegramClient
+        from telethon.errors import FloodWaitError, SlowModeWaitError
+        from telethon.network import MTProtoSender
+        from telethon.sessions import MemorySession
+
+        fixture = Client()
+        client = TelegramClient(MemorySession(), 1, 'offline', flood_sleep_threshold=60)
+        client.get_entity = fixture.get_entity
+        client.get_input_entity = fixture.get_input_entity
+        adapter = TelethonAdapter(client)
+        rejected = set()
+
+        async def network(request, *, ordered):
+            if isinstance(request, (functions.messages.SendMessageRequest, functions.messages.EditMessageRequest)):
+                if request.message not in rejected:
+                    rejected.add(request.message)
+                    # Slow mode isn't cached across sends; the normal reply must
+                    # encounter its own wait and use Telethon's built-in retry.
+                    error = FloodWaitError if request.message == 'Running' else SlowModeWaitError
+                    raise error(request=request, capture=15)
+            return await fixture(request)
+
+        with (patch.object(MTProtoSender, 'send', side_effect=network),
+              patch('asyncio.sleep') as sleep):
+            group, = await adapter.allowed_groups(7)
+            with self.assertRaises(SlowModeWaitError):
+                await adapter.send_progress(group, 101, 'Accepted', 2, random_id=99)
+            with self.assertRaises(FloodWaitError):
+                await adapter.edit_progress(group, 500, 'Running')
+            sleep.assert_not_awaited()
+            self.assertEqual(await adapter.send_text(group, 101, 'Done', 2), '500')
+            sleep.assert_awaited_once_with(15)
+
     async def test_only_admission_uses_silent_send_and_updates_are_raw_edits(self):
         client = Client()
         adapter = TelethonAdapter(client)

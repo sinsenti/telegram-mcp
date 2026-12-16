@@ -53,7 +53,7 @@ for line in sys.stdin:
             continue
         rollout.write_text('materialized')
         result={'turn':{'id':'turn-actual'}}
-        print(json.dumps({'method':'item/completed','params':{'threadId':'chat-actual','turnId':'turn-actual','item':{'type':'agentMessage','phase':'commentary','text':'Working'}}}), flush=True)
+        print(json.dumps({'method':'item/completed','params':{'threadId':'chat-actual','turnId':'turn-actual','item':{'type':'agentMessage','phase':'commentary','id':'item-2','text':'Working'}}}), flush=True)
     print(json.dumps({'id':m['id'],'result':result}), flush=True)
     if method=='turn/start':
         text=json.dumps({'status':'completed','explanation':'Done.','markdown':'# Result\n\n42'})
@@ -139,7 +139,7 @@ class CodexAdapterTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result.explanation, 'Done.')
 
     async def test_only_completed_commentary_for_the_accepted_turn_reaches_progress(self):
-        item = dict(type='agentMessage', phase='commentary', text='Private')
+        item = dict(type='agentMessage', id='item-1', phase='commentary', text='Private')
         params = dict(threadId='chat-actual', turnId='turn-actual', item=item)
         events = [
             dict(method='item/agentMessage/delta', params=dict(params, delta='Fragment')),
@@ -147,11 +147,13 @@ class CodexAdapterTests(unittest.IsolatedAsyncioTestCase):
             dict(method='item/completed', params=dict(params, threadId='other')),
             dict(method='item/completed', params=dict(params, turnId='other')),
         ]
-        for change in (dict(type='reasoning'), dict(type='commandExecution'), dict(phase=None),
+        visible = '    解析 `src/认证.py` 中的 token：\n```py\nprint("🔎")\n```\n'
+        for change in (dict(type='reasoning'), dict(type='commandExecution'),
+                       dict(type='functionCallOutput'), dict(phase=None),
                        dict(phase='partial_answer'), dict(moderation={'moderated': True}),
-                       dict(text='Reviewing the tests.')):
+                       dict(text=visible, memoryCitation={'entries': []}, delivery='async')):
             events.append(dict(method='item/completed', params=dict(params, item=dict(item, **change))))
-        server = SERVER.replace("        rollout.write_text", "        for event in " + repr(events)
+        server = SERVER.replace("        rollout.write_text", "        Path('prompt').write_text(p['input'][0]['text'])\n        for event in " + repr(events)
                                 + ": print(json.dumps(event), flush=True)\n        rollout.write_text")
         updates = []
 
@@ -166,7 +168,8 @@ class CodexAdapterTests(unittest.IsolatedAsyncioTestCase):
             chat = await codex.create_chat(path)
             result = await codex.run(chat, path, 'Write the answer', on_commentary=commentary)
             self.assertEqual(result.explanation, 'Done.')
-            self.assertEqual(updates, [('turn-actual', 'Reviewing the tests.'), ('turn-actual', 'Working')])
+            self.assertEqual((path / 'prompt').read_text(), 'Write the answer')
+            self.assertEqual(updates, [('turn-actual', visible), ('turn-actual', 'Working')])
 
     async def test_commentary_failure_does_not_lose_completed_result(self):
         async def offline(turn, text):
@@ -210,7 +213,7 @@ class CodexAdapterTests(unittest.IsolatedAsyncioTestCase):
             script.write_text(SERVER)
             codex=CodexAppServer(command=[sys.executable, str(script), 'approval'])
             chat=await codex.create_chat(path)
-            with self.assertRaisesRegex(Blocked, 'Needs permission'):
+            with self.assertRaisesRegex(Blocked, 'requires human attention'):
                 await codex.run(chat, path, 'Run a task')
             with self.assertRaises(ProcessLookupError):
                 os.kill(int((path/'server.pid').read_text()),0)

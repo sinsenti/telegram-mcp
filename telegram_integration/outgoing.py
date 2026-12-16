@@ -29,6 +29,15 @@ class Outgoing:
             AND CAST(json_extract(data,'$.message_id') AS INTEGER)=?
         """, (group, message)).fetchone() is not None
 
+    def possible_echo(self, group, text):
+        """Unconfirmed legacy sends have no recorded payload to rule out."""
+        return self.app.db.execute("""
+            SELECT 1 FROM generated_sends AS send
+            LEFT JOIN outgoing_operations AS op ON op.id=send.id
+            WHERE send.group_id=? AND send.status!='confirmed'
+            AND (op.id IS NULL OR json_extract(op.data,'$.args[1]')=?) LIMIT 1
+        """, (group, text)).fetchone() is not None
+
     def acknowledge(self, random_id, message_id):
         if self.app.progress.acknowledge(random_id, message_id):
             return True

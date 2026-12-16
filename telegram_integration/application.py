@@ -22,7 +22,8 @@ def binding_released(task):
 
 
 class Application:
-    def __init__(self, database: Path, workspace: Path, telegram: TelegramAdapter, codex: CodexAdapter, catalog=None):
+    def __init__(self, database: Path, workspace: Path, telegram: TelegramAdapter, codex: CodexAdapter, catalog=None, *, live_preview=True, remote_approvals=False):
+        self.live_preview = live_preview
         database.parent.mkdir(parents=True, exist_ok=True)
         self.execution_path = database.resolve().with_name(database.resolve().name+'.execution.lock')
         self.db = sqlite3.connect(database)
@@ -41,6 +42,9 @@ class Application:
         self.folder_access = FolderAccess(self)
         from .control import ControlGroup
         self.control = ControlGroup(self)
+        from .approvals import Reviews
+        self.reviews = Reviews(self)
+        self.remote_approvals = remote_approvals
         if hasattr(telegram,'set_access_guard'):
             telegram.set_access_guard(self.folder_access.check_enabled)
         from .worktrees import Worktrees
@@ -55,6 +59,7 @@ class Application:
         self.progress = Progress(self)
 
     async def close(self):
+        self.reviews.invalidate()
         try:
             await self.codex.aclose()
         finally:
@@ -120,6 +125,28 @@ class Application:
         epoch, enabled = self.folder_access.state(group_id)
         if not enabled or epoch != expected:
             raise Blocked('Task is paused after folder removal; a fresh request is required')
+
+    async def verify_review_project(self, task):
+        await self._validate_start_route(task, await asyncio.to_thread(self.catalog.refresh))
+        observed = await self.codex.observe_chat(task['chat_id'], Path(task['cwd']))
+        if any(observed.get(key) != task[key] for key in ('chat_id', 'cwd', 'project_id')):
+            raise Blocked('Project placement changed')
+
+    def require_active_task(self, task):
+        """Synchronous final check after remote review and immediately before sending."""
+        current = self._task(task['task_id'])
+        row = self.db.execute('SELECT data FROM group_projects WHERE id=?', (task['group_id'],)).fetchone()
+        mapping = json.loads(row[0]) if row else {}
+        keys = ('run', 'client_request_id', 'chat_id', 'turn_id', 'project_id', 'cwd', 'group_id', 'topic_id')
+        if (self.folder_access.state(task['group_id']) != (task['access_epoch'], 1)
+                or mapping.get('project_id') != task['project_id']
+                or mapping.get('cwd') != VerifiedDestination.from_record(task).root
+                or VerifiedDestination.from_record(current) != VerifiedDestination.from_record(task)
+                or any(current.get(k) != task[k] for k in keys)
+                or current['phase'] != 'executing' or current['status'] != 'running'
+                or current.get('cancel_request') or current.get('interruption')):
+            raise Blocked('Review no longer active')
+        self._validate_topic_binding(current)
 
     async def _read(self, group_id, message_id):
         await self._access(group_id)
@@ -217,6 +244,9 @@ class Application:
 
     async def handle(self, command: dict) -> dict:
         """Keep held-event admission outside execution and monitoring ownership."""
+        # Veto an in-flight decision before waiting for admission locks or Telegram.
+        if command.get('action') == 'telegram_event' and (command.get('kind') == 'edited_message' or command.get('edited')):
+            self.reviews.edited(command['group_id'], command['message_id'])
         if (command.get("action") in ("monitor_status", "status")
                 or (command.get("action") == "telegram_event"
                     and commands.command_name(command.get("text", "")) in commands.READ_ONLY)):
@@ -620,6 +650,7 @@ class Application:
         destination.validate_catalog(projects)
         await self._task_access(task)
         await self._verify_destination(task, dict(project_id=destination.project_id,cwd=destination.root))
+        return next(project for project in projects if project.id == destination.project_id)
 
     async def _start_captured(self, task, text, inputs):
         """Initiate each external operation only after its durable intent exists."""
@@ -652,9 +683,11 @@ class Application:
         if task.get('project_id'):
             self._validate_topic_binding(task)
             projects = await asyncio.to_thread(self.catalog.refresh)
-            await self._validate_start_route(task, projects)
+            project = await self._validate_start_route(task, projects)
+            if self.remote_approvals and self.control.status().get('group_id') and hasattr(self.telegram, 'review_message'):
+                route['on_approval'] = lambda params: self.reviews.review(task.copy(), project.name, params)
             route['project_id'] = task['project_id']
-            route['allow_legacy'] = (task.get('membership') == 'unique_project_cwd'
+            route['allow_legacy'] = (not task.get('checkout') and task.get('membership') == 'unique_project_cwd'
                 and sum(str(root) == task['cwd'] for p in projects for root in p.roots) == 1)
             await self._task_access(task)
         await self.claims.verify(task)
@@ -673,9 +706,10 @@ class Application:
             if request_id and task.get('turn_id') == turn_id:
                 await self.progress.commentary(request_id, turn_id, update)
 
-        if hasattr(self.telegram, 'send_progress'):
-            route['on_commentary'] = commentary
         prompt=text+'\n\nReturn the result as Markdown in your final answer. Identify blockers explicitly.'
+        if (self.live_preview and task.get('project_id') and task.get('topic_id')
+                and hasattr(self.telegram, 'send_progress')):
+            route['on_commentary'] = commentary
         try:
             return await self.codex.run(task['chat_id'],Path(task.get('cwd',task['folder'])),prompt,
                 inputs=inputs,client_request_id=task['client_request_id'],on_turn_accepted=accepted,output_directory=output_directory,**route)

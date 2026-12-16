@@ -5,7 +5,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import telethon
-from telegram_integration import catalog, codex, telegram
+from telegram_integration import catalog, codex, telegram, progress_client
 from telegram_integration.contracts import Message, TurnObservation
 import test_routing
 
@@ -54,7 +54,7 @@ class Codex(test_routing.Codex):
         await asyncio.Event().wait()
 
 
-telethon.TelegramClient = Client
+telethon.TelegramClient = progress_client.TelegramClient = Client
 telegram.TelethonAdapter = lambda client: Telegram()
 catalog.CodexProjectCatalog = lambda: test_routing.Catalog(Path.cwd())
 codex.CodexAppServer = Codex

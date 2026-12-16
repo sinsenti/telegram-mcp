@@ -6,6 +6,7 @@ import secrets
 from urllib.parse import urlparse, parse_qs
 from dataclasses import replace
 from telethon import errors, utils
+from .progress_client import progress_rpc
 from telethon.tl import functions, types
 from .contracts import fits_telegram, Blocked, MissingMessage, Context, Message, Attachment, GroupMetadata, FrozenDocument
 
@@ -162,6 +163,11 @@ class TelethonAdapter:
             raise Blocked('Telegram resolved a different group metadata destination')
         await self._peer(group_id)
         return GroupMetadata(group_id, entity.title)
+
+    async def review_message(self, group_id, message_id):
+        """Keep original authorship, edit and forwarding metadata for a live review."""
+        peer = await self._peer(group_id)
+        return await self.client.get_messages(peer, ids=message_id)
 
     async def message(self, group_id, message_id):
         peer=await self._peer(group_id)
@@ -360,9 +366,11 @@ class TelethonAdapter:
         if observer: observer(random_id,int(identity))
         return identity
 
+    @progress_rpc()
     async def send_progress(self, group_id, message_id, text, topic_id, *, random_id, before_rpc=None):
         return await self.send_text(group_id, message_id, text, topic_id, random_id=random_id, silent=True, before_rpc=before_rpc)
 
+    @progress_rpc()
     async def edit_progress(self, group_id, message_id, text):
         peer = await self._peer(group_id)
         try:
@@ -374,7 +382,7 @@ class TelethonAdapter:
                 errors.MessageEditTimeExpiredError) as error:
             raise MissingMessage("Progress reply is no longer editable") from error
 
-    async def send_text(self, group_id, message_id, text, topic_id, *, random_id=None, silent=False, before_rpc=None):
+    async def send_text(self, group_id, message_id, text, topic_id, *, random_id=None, silent=False, no_webpage=False, before_rpc=None):
         peer=await self._peer(group_id)
         # Explanation is intentionally short; result body goes into the Markdown file.
         if not fits_telegram(text):
@@ -382,7 +390,7 @@ class TelethonAdapter:
         random_id=secrets.randbits(63) if random_id is None else random_id
         if before_rpc:
             before_rpc()
-        result=await self.client(functions.messages.SendMessageRequest(peer=peer,message=text,silent=silent,
+        result=await self.client(functions.messages.SendMessageRequest(peer=peer,message=text,silent=silent,no_webpage=no_webpage,
             random_id=random_id,reply_to=None if message_id is None else types.InputReplyToMessage(message_id,top_msg_id=None if topic_id == 1 else topic_id)))
         return self._sent(result,random_id)
 

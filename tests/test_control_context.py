@@ -123,3 +123,14 @@ class ControlContextTests(unittest.IsolatedAsyncioTestCase):
         self.history = [Message(10, 101, 'edited command', topic_id=2)]
         captured = await self.request(105, '#codex write notes')
         self.assertEqual([m['message_id'] for m in captured], [105])
+
+    async def test_review_traffic_excluded_across_restart_and_edits(self):
+        await self.app.handle(self.event(101, '#approve abc'))
+        await self.restart()
+        self.history = [
+            Message(10, 101, 'edited decision', topic_id=2),
+            Message(10, 102, '#reject abc', topic_id=2),
+            Message(10, 103, '#permission\nProject: Demo\n#approve abc', topic_id=2),
+        ]
+        captured = await self.request(104, 'Start #codex')
+        self.assertEqual([m['message_id'] for m in captured], [104])

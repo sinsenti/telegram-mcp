@@ -76,3 +76,70 @@ class Worktrees(WorktreeCase):
         result = await self.dispatch()
         self.assertEqual(result['status'], 'blocked')
         self.assertFalse(result.get('chat_id'))
+
+    async def test_control_approval_checks_checkout_again_when_owner_replies(self):
+        from datetime import datetime, timezone
+        from types import SimpleNamespace
+        from test_approvals import request, review_token
+        from telegram_integration.contracts import RunResult
+        from telegram_integration.listener import deliver
+
+        prompts = asyncio.Queue()
+        messages = {}
+        decisions = {}
+
+        def message(text):
+            mid = 500 + len(messages)
+            messages[mid] = SimpleNamespace(
+                id=mid, chat_id=11, sender_id=77, out=True, raw_text=text,
+                date=datetime.now(timezone.utc), edit_date=None, fwd_from=None,
+            )
+            return messages[mid]
+
+        async def send(group, source, text, topic, **options):
+            if text.startswith('#permission'):
+                self.assertEqual(group, 11)
+                options['before_rpc']()
+                prompts.put_nowait(text)
+                return str(message(text).id)
+            return '201'
+
+        async def read(group, mid):
+            self.assertEqual(group, 11)
+            return messages[mid]
+
+        async def private(group, owner):
+            return (group, owner) == (11, 77)
+
+        async def run(chat, cwd, prompt, **options):
+            turn = chat + '-turn'
+            await options['on_turn_accepted'](turn)
+            params = request(threadId=chat, turnId=turn, cwd=str(cwd))
+            decisions[chat] = await options['on_approval'](params)
+            return RunResult('Done', 'Hello', turn)
+
+        self.telegram.owner_only = private
+        self.telegram.send_text = send
+        self.telegram.review_message = read
+        self.codex.run = run
+        self.app.remote_approvals = True
+        self.assertEqual((await self.app.handle(dict(action='configure_control', group_id=11)))['status'], 'configured')
+        async with asyncio.timeout(10):
+            for topic in (2, 3):
+                await self.link(topic)
+                await self.enqueue(topic)
+            pending = {}
+            for topic in (2, 3):
+                worker = asyncio.create_task(self.dispatch())
+                self.workers.append(worker)
+                self.addCleanup(worker.cancel)
+                text = await prompts.get()
+                self.assertIn(f'Directory: {self.root / f"test-{topic}"}\n', text)
+                pending[topic] = worker, review_token(text)
+            self.git('switch', '--detach', cwd=self.root / 'test-3')
+            for topic in (3, 2):
+                worker, token = pending[topic]
+                event = SimpleNamespace(chat_id=11, message=message('#approve ' + token))
+                self.assertEqual((await deliver(self.app, event, 77))['status'], 'received')
+                self.assertEqual((await worker)['status'], 'blocked' if topic == 3 else 'finished')
+        self.assertEqual(decisions, {'test-2': 'accept'})
