@@ -59,6 +59,10 @@ async def run(args):
     local.mkdir(mode=0o700,parents=True,exist_ok=True)
     local.chmod(0o700)
     config={**dotenv_values(root/'.env'), **os.environ}
+    if args.mode in ('start', 'stop', 'restart'):
+        from .lifecycle import manage
+        print(await manage(local, args.mode, config, args.debug))
+        return
     api_id=config.get('TELEGRAM_API_ID')
     api_hash=config.get('TELEGRAM_API_HASH')
     if not api_id or not api_hash:
@@ -96,7 +100,8 @@ async def run(args):
 def main():
     parser=argparse.ArgumentParser(description='Local Telegram/Codex manual task integration')
     parser.add_argument('--root',default='.',help='Integration repository root; test tasks are stored inside .local/tasks')
-    parser.add_argument('mode',choices=['login','login-qr','folders','command','mcp'])
+    parser.add_argument('--debug',action='store_true',help='Use debug logging for this listener session')
+    parser.add_argument('mode',choices=['login','login-qr','folders','command','mcp','start','stop','restart'])
     parser.add_argument('command',nargs='?',help='JSON command; otherwise read command from stdin')
     args=parser.parse_args()
     try:

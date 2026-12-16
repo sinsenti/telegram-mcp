@@ -57,8 +57,10 @@ The existing Codex login/configuration must already work. The launcher uses inst
 After authenticating and selecting the folder, start the local listener:
 
 ```sh
-uv run --locked --env-file .env python -m telegram_integration.listener --state-directory .local
+uv run --locked telegram-codex start
 ```
+
+You can close the terminal after launch. Run `uv run --locked telegram-codex stop` to end the session or `uv run --locked telegram-codex restart` to reuse the saved queue and workspace.
 
 Starting it enables monitoring and sends readiness messages to newly enabled groups. Prepare context in a project topic, then post a fresh `#codex` request yourself. Historical markers, edits adding the marker, forwarded messages, other authors, and generated integration output do not start work. Requests execute one at a time in durable admission order; current context is captured only through each trigger’s message ID. Deleting a pending trigger or removing its marker cancels that request. The listener maintains topic titles and pinned references, catches up in bounded batches, and retains queue progress across restarts. See [monitoring](docs/monitoring.md), [queue behavior](docs/queue.md), and [catch-up](docs/catchup.md).
 
