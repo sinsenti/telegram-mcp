@@ -4,7 +4,7 @@ from enum import StrEnum
 import json
 import re
 from .reconnection import TELEGRAM_TRANSIENT
-from .authorization import check_codex, check_telegram, TELEGRAM_ERRORS, sign_in_required, renewed, TelegramAuthorizationRequired
+from .authorization import CodexAuthorizationRequired, check_codex, check_telegram, TELEGRAM_ERRORS, sign_in_required, renewed, TelegramAuthorizationRequired
 from .routing_commands import RoutingCommands
 from . import commands, request_actions
 from .contracts import Blocked, MissingMessage
@@ -420,9 +420,12 @@ class Monitoring:
                         or (task['group_id'],task['message_id'],task['topic_id']) != (group,message,trigger.topic_id)):
                     raise Blocked('Waiting request no longer matches the original task')
                 task.update(phase='captured', status='running')
+                app._save(task)
                 outcome = await Recovery(app).one(task)
             else:
                 outcome=await app._handle(dict(action='task',group_id=group,message_id=message,scope='topic',destination='project',context_upper_bound=message,request_sequence=sequence,source_topic_id=trigger.topic_id))
+        except CodexAuthorizationRequired:
+            raise
         except (*TELEGRAM_TRANSIENT, *TELEGRAM_ERRORS) as error:
             # Only an unbound claim precedes every external task effect.
             with app.db:

@@ -9,7 +9,7 @@ import uuid
 from dataclasses import asdict, replace
 from pathlib import Path
 from .reconnection import TELEGRAM_TRANSIENT
-from .authorization import TELEGRAM_ERRORS, require_sign_in, CodexAuthorizationRequired
+from .authorization import TELEGRAM_ERRORS, require_sign_in, CodexAuthorizationRequired, check_telegram, check_codex, setting
 from . import interruption
 from .contracts import TurnInterrupted, Blocked, ChatBusy, StartRefused, CodexAdapter, TelegramAdapter, TaskInput
 from .attachments import owned_directory, family, digest, validate_evidence, FAMILIES
@@ -254,6 +254,12 @@ class Application:
                         try:
                             if action in ('task','followup','chat_command','link') and self.monitoring.requires_recovery():
                                 return {'status':'blocked','reason':'A previous automatic request requires recovery before manual execution'}
+                            if action in ("task", "followup", "link", "chat_command", "reconcile_reports"):
+                                await check_telegram(self)
+                                if setting(self.db, "codex_owner"):
+                                    pause = await check_codex(self)
+                                    if pause:
+                                        return dict(pause, status="blocked")
                             if action == 'dispatch_pending':
                                 async with self.progress.during_dispatch():
                                     return await self.monitoring.dispatch()
@@ -262,8 +268,8 @@ class Application:
                             await self.codex.aclose()
                 finally:
                     fcntl.flock(ownership,fcntl.LOCK_UN)
-        except TELEGRAM_ERRORS:
-            pause = require_sign_in(self.db, 'telegram')
+        except (CodexAuthorizationRequired, *TELEGRAM_ERRORS) as exc:
+            pause = require_sign_in(self.db, 'codex' if isinstance(exc, CodexAuthorizationRequired) else 'telegram')
             if action != 'dispatch_pending':
                 pause['status'] = 'blocked'
             return pause

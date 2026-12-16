@@ -6,7 +6,7 @@ Only fully captured work with no external intent may enter the normal start path
 import json
 from pathlib import Path
 from .attachments import digest, owned_directory
-from .authorization import check_telegram, check_codex
+from .authorization import check_telegram, check_codex, TELEGRAM_ERRORS, CodexAuthorizationRequired
 from . import interruption
 from .contracts import TurnInterrupted, Blocked, ChatBusy, RunResult, InputEvidence, TaskInput, ResultArtifact
 
@@ -70,6 +70,9 @@ class Recovery:
             elif observation.status in ('interrupted','failed'):
                 task['phase']='terminal_'+observation.status
             task['reason']=observation.reason or 'Access remains paused; known turn is '+observation.status
+        except (CodexAuthorizationRequired, *TELEGRAM_ERRORS):
+            self.app.monitoring.recovery_due = True
+            raise
         except Exception as exc:
             task['reason']=str(exc)
         task['status']='paused'; self.app._save(task)
@@ -162,6 +165,9 @@ class Recovery:
             await interruption.stopped(app, task, exc.turn_id)
         except ChatBusy:
             return task
+        except (CodexAuthorizationRequired, *TELEGRAM_ERRORS):
+            self.app.monitoring.recovery_due = True
+            raise
         except Exception as exc:
             task.update(status='blocked',reason=str(exc)); app._save(task)
         return task
