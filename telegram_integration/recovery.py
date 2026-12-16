@@ -73,14 +73,36 @@ class Recovery:
         task['status']='paused'; self.app._save(task)
         return task
 
+    async def validate_route(self, task, *, check_chat=True):
+        app=self.app
+        app._validate_topic_binding(task)
+        if not task.get('project_id'):
+            return
+        project=await app._project(task['group_id'])
+        if project.get('project_id')!=task['project_id'] or project.get('cwd')!=task['cwd']:
+            raise Blocked('Saved task destination differs from its current group assignment')
+        if check_chat and task.get('chat_id'):
+            placement=await app._placement(task)
+            if placement['status']=='unresolved': raise Blocked(placement['reason'])
+
+    async def finish_observed(self, task, result):
+        # Keep terminal output even when validation blocks delivery.
+        await self.validate_route(task,check_chat=False)  # _finish_result checks placement
+        self.snapshot(task)
+        await self.app._finish_result(task,result,self.inputs(task))
+
     async def one(self, task):
         app=self.app; phase=task.get('phase')
+        task.pop('owner_guidance',None)
         try:
             if phase=='complete' and task.get('status')=='finished': return task
             if task.get('status')=='paused': return await self.paused(task)
-            if phase in ('reporting','complete'):
-                return await app._handle({'action':'reconcile_reports','task_id':task['task_id']})
             await app._task_access(task)
+            if phase in ('reporting','complete'):
+                await self.validate_route(task)
+                self.snapshot(task)
+                self.inputs(task)
+                return await app._deliver_reports(task)
             if phase == 'creating_chat' and task.get('chat_id') and not task.get('client_request_id'):
                 # The create response was committed; only the known chat may run.
                 task['phase']=phase='captured'; app._save(task)
@@ -90,14 +112,7 @@ class Recovery:
                 if (task.get('codex_create_intent') and not task.get('chat_id')) or task.get('client_request_id'):
                     raise Blocked('Captured work has an external intent; reconcile it before continuing')
                 text=self.snapshot(task); inputs=self.inputs(task)
-                app._validate_topic_binding(task)
-                if task.get('project_id'):
-                    project=await app._project(task['group_id'])
-                    if project.get('project_id')!=task['project_id'] or project.get('cwd')!=task['cwd']:
-                        raise Blocked('Captured task destination differs from its current group assignment')
-                    if task.get('chat_id'):
-                        placement=await app._placement(task)
-                        if placement['status']=='unresolved': raise Blocked(placement['reason'])
+                await self.validate_route(task)
                 result=await app._start_captured(task,text,inputs)
                 await app._finish_result(task,result,inputs)
             elif phase == 'terminal_result':
@@ -108,11 +123,14 @@ class Recovery:
                 result=RunResult(**data)
                 if task.get('turn_id') and result.turn_id!=task['turn_id']:
                     raise Blocked('Saved result has a different turn identity')
-                await app._finish_result(task,result,self.inputs(task))
+                await self.finish_observed(task,result)
             elif phase == 'creating_chat':
+                task['owner_guidance']='Chat creation is uncertain. Inspect existing Codex chats before deciding whether to retry.'
                 raise Blocked('Chat creation outcome is unresolved; no replacement chat will be created')
             elif phase == 'executing':
                 observation=await self.observe(task)
+                if observation.status=='unknown':
+                    task['owner_guidance']='Turn outcome is uncertain. Inspect the original chat before deciding whether to retry.'
                 if observation.status=='completed':
                     # Protocol completion is final even if structured output is missing.
                     task['phase']='terminal_result'; app._save(task)
@@ -123,7 +141,7 @@ class Recovery:
                         raise Blocked('Recovered result has a different turn identity')
                     # Keep terminal output even when original validation blocks delivery.
                     app._store_result(task,observation.result)
-                    await app._finish_result(task,observation.result,self.inputs(task))
+                    await self.finish_observed(task,observation.result)
                 elif observation.status in ('interrupted','failed'):
                     task['phase']='terminal_'+observation.status
                     raise Blocked(observation.reason or 'Known turn is '+observation.status+'; inspect retained progress before continuing')
