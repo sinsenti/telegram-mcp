@@ -100,6 +100,7 @@ class Recovery:
     async def one(self, task):
         app=self.app; phase=task.get('phase')
         task.pop('owner_guidance',None)
+        task.pop('observed_running', None)
         try:
             await interruption.report(app, task)
             if task.get('status') == 'cancelled': return task
@@ -152,6 +153,8 @@ class Recovery:
                 raise Blocked('Chat creation outcome is unresolved; no replacement chat will be created')
             elif phase == 'executing':
                 observation=await self.observe(task)
+                if observation.status in ('inProgress', 'running'):
+                    task['observed_running'] = True
                 if observation.status=='unknown':
                     task['owner_guidance']='Turn outcome is uncertain. Inspect the original chat before deciding whether to retry.'
                 if observation.status=='completed':
@@ -207,6 +210,6 @@ class Recovery:
                 outcome = task
             else:
                 outcome=await self.one(task)
-            app.monitoring.record_recovery_outcome(outcome)
+            await app.monitoring.record_recovery_outcome(outcome)
             outcomes.append(outcome)
         return {'status':'blocked' if any(t['status'] in ('blocked','paused') for t in outcomes) else 'recovered','tasks':outcomes}

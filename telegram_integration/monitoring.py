@@ -113,7 +113,7 @@ class Monitoring:
                 if not json.loads(data).get('task_id'):
                     app.db.execute("UPDATE trigger_requests SET status='pending' WHERE sequence=? AND status='running'",(sequence,))
 
-    def record_recovery_outcome(self, task):
+    async def record_recovery_outcome(self, task):
         """Reconcile only the current claimed run; retain historical outcomes."""
         if task.get('status') == 'pending':
             return
@@ -130,6 +130,9 @@ class Monitoring:
                 if task.get('phase') in ('creating_chat','executing'): status='uncertain'
                 request['outcome']=task
                 app.db.execute('UPDATE trigger_requests SET status=?,data=? WHERE sequence=?',(status,json.dumps(request),sequence))
+
+        if task.get('status') == 'blocked' and not task.get('observed_running'):
+            await self.reconcile_blockers()
 
     async def handle(self, c, *, replay=False, commit=True, access_checked=False):
         app=self.app
@@ -310,7 +313,14 @@ class Monitoring:
                     'the saved result before starting any new work.')
         elif outcome.get('status')=='project_choice':
             text = 'Choose a matching project with #project or assign it locally. Then post a fresh #codex request.'
-        event['blocker_notification']={'operation_key':f'request:{sequence}:blocker','status':'pending'}
+        elif outcome.get('phase') in ('creating_chat', 'executing'):
+            text = 'Codex outcome uncertain. Check #status and inspect the original chat before repeating any work.'
+        elif outcome.get('task_id'):
+            text = 'Codex request blocked. Check #status and inspect the saved task before retrying.'
+        key = f'request:{sequence}:blocker'
+        if outcome.get('run'):
+            key += f":{outcome['run']}"
+        event['blocker_notification']={'operation_key':key,'status':'pending'}
         with app.db:
             app.db.execute('UPDATE trigger_requests SET data=? WHERE sequence=?',(json.dumps(event),sequence))
         try:
@@ -327,7 +337,10 @@ class Monitoring:
         """Bounded recovery includes the gap before an outgoing row was created."""
         rows=self.app.db.execute("""
             SELECT sequence,data FROM trigger_requests
-            WHERE status='blocked' AND json_extract(data,'$.task_id') IS NULL
+            WHERE status IN ('blocked','uncertain')
+              AND json_extract(data,'$.outcome.blocker_report_id') IS NULL
+              AND json_extract(data,'$.outcome.observed_running') IS NULL
+              AND json_extract(data,'$.outcome.sign_in') IS NULL
               AND json_extract(data,'$.outcome.status') IN ('blocked','project_choice')
               AND COALESCE(json_extract(data,'$.blocker_notification.status'),'')!='confirmed'
             ORDER BY sequence LIMIT 10
@@ -454,6 +467,6 @@ class Monitoring:
                 status='uncertain'
         with app.db:
             app.db.execute("UPDATE trigger_requests SET status=CASE WHEN status='paused' THEN 'paused' ELSE ? END,data=? WHERE sequence=?",(status,json.dumps(event),sequence))
-        if status=='blocked' and (not event.get('task_id') or outcome.get('phase') == 'reporting'):
+        if status in ('blocked', 'uncertain') and not outcome.get('blocker_report_id') and not outcome.get('sign_in'):
             await self.notify_blocker(sequence,event)
         return outcome

@@ -339,3 +339,19 @@ class RetryTests(unittest.IsolatedAsyncioTestCase):
         await self.command(103)
         await self.dispatch()
         self.assertEqual((len(interruptions), len(self.starts)), (0, 2))
+
+    async def test_failed_retry_posts_one_separate_safe_notice_across_recovery(self):
+        await self.dispatch()
+        await self.command()
+        self.success = lambda turn: RunResult('Blocked', '/private/secret', turn, status='blocked')
+        before = len(self.sent)
+        result = await self.dispatch()
+        self.assertEqual(result['status'], 'blocked')
+        await self.restart()
+        await self.app.handle({'action': 'recover'})
+        await self.dispatch()
+        self.assertEqual(len(self.sent), before + 1)
+        group, reply, text, topic = self.sent[-1]
+        self.assertEqual((group, reply, topic), (10, 101, 2))
+        self.assertIn('#status', text)
+        self.assertNotIn('secret', text)

@@ -922,16 +922,10 @@ class Application:
             if task.get('cancel_request') and task.get('phase') == 'executing':
                 task['reason'] = 'Interruption uncertain. Inspect the original chat before retrying.'
                 task['cancel_request']['status'] = 'uncertain'
-            if task.get('phase') != 'reporting':
+            if task.get('phase') != 'reporting' and c.get('request_sequence') is None:
                 try:
                     await self._task_access(task)
                     text = 'Blocked: ' + task['reason']
-                    if c.get('request_sequence') is not None and not task.get('cancel_request'):
-                        if task.get('phase') in ('creating_chat', 'executing'):
-                            text = ('Codex outcome uncertain. Check #status and inspect the original '
-                                    'chat before repeating any work.')
-                        elif task.get('result_status') != 'blocked':
-                            text = 'Codex request blocked. Check #status and inspect the saved task before retrying.'
                     task['blocker_report_id'] = await self._send_generated(
                         'text', task['group_id'], task['message_id'], text, task['topic_id'])
                 except Exception as report_exc:

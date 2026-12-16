@@ -121,7 +121,7 @@ async def dispatch_retry(app):
     # a lost start against its exact correlation before considering a new turn.
     if task['phase'] not in ('terminal_failed', 'terminal_interrupted') and task.get('result_status') != 'blocked':
         task = await recovery.one(task)
-        app.monitoring.record_recovery_outcome(task)
+        await app.monitoring.record_recovery_outcome(task)
         if task['phase'] == 'executing' and not (target['confirm'] and task.get('owner_guidance')):
             return await refuse(app, sequence, task, 'Original turn is running or could not be verified. No retry started.')
         if task['phase'] not in ('executing', 'terminal_failed', 'terminal_interrupted'):
@@ -143,6 +143,7 @@ async def dispatch_retry(app):
     except (Blocked, OSError, KeyError):
         return await refuse(app, sequence, task, 'Retry inputs are unavailable or changed. Check the task folder.')
     event.pop('outcome')
+    event.pop('blocker_notification', None)
     event.setdefault('attempts', []).append(task)
     with app.db:
         claimed = app.db.execute("""
@@ -154,5 +155,5 @@ async def dispatch_retry(app):
             return {'status': 'blocked', 'reason': 'Retry is no longer authorized.'}
         app._save(attempt)
     task = await recovery.one(attempt)
-    app.monitoring.record_recovery_outcome(task)
+    await app.monitoring.record_recovery_outcome(task)
     return task
