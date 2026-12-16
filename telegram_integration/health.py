@@ -93,6 +93,16 @@ def read_health(local, *, now=None):
     if listener == 'stopped':
         report['connection'] = 'disconnected'
     report['recovery_blockers'] = _blockers(local, listener == 'stopped')
+    from .reconnection import TELEGRAM_HELP
+    from .authorization import sign_in_required
+    database = (local / 'state.sqlite').absolute().as_uri() + '?mode=ro'
+    try:
+        with closing(sqlite3.connect(database, uri=True, timeout=0.1)) as db:
+            report['sign_in_required'] = sign_in_required(db)
+    except sqlite3.Error:
+        report['sign_in_required'] = {}
+    if data.get('authorization') == 'unauthorized':
+        report['sign_in_required']['telegram'] = TELEGRAM_HELP
     return report
 
 

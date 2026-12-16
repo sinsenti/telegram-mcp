@@ -4,6 +4,7 @@ import time
 
 from .contracts import MissingMessage
 from .health import read_health
+from .authorization import sign_in_required
 
 READ_ONLY = {'#help', '#status', '#queue', '#health'}
 REQUEST_ACTIONS = {'#cancel', '#retry'}
@@ -89,6 +90,7 @@ def health_report(app):
         f"Dispatch {state('dispatch', *worker)} · Refresh {state('refresh', *worker)}\n"
         f"Codex {state('codex', 'installed', 'unavailable', 'active')}\n"
         f"Last sync {age} · Recovery blockers {count}"
+        + "".join("\n" + text for text in sign_in_required(app.db).values())
     )
 
 

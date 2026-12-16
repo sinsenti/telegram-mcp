@@ -1,12 +1,24 @@
 """Local app-server launcher. Configured model and permission policy are inherited."""
 import asyncio
+import hashlib
 from contextlib import asynccontextmanager
 import json
 from pathlib import Path
 from dataclasses import asdict
 from copy import deepcopy
 
+from .authorization import API_KEY_MODE, CodexAuthorizationRequired
 from .contracts import InterruptRejected, TurnInterrupted, Blocked, ChatBusy, StartRefused, RunResult, InputEvidence, TurnObservation, ResultArtifact
+
+
+def _check_authorization(error):
+    if not isinstance(error, dict):
+        return
+    info = error.get('codexErrorInfo')
+    if info == 'unauthorized' or (isinstance(info, dict) and any(
+            isinstance(value, dict) and value.get('httpStatusCode') == 401
+            for value in info.values())):
+        raise CodexAuthorizationRequired()
 
 
 _RESULT_SCHEMA = {
@@ -91,6 +103,9 @@ class _Connection:
             await self.send({'id':request_id,'method':method,'params':params})
             message = await asyncio.wait_for(future,self.timeout)
             if 'error' in message:
+                _check_authorization(message['error'].get('data'))
+                if message['error'].get('code') == 401:
+                    raise CodexAuthorizationRequired()
                 if method == 'turn/start':
                     raise Blocked('Codex rejected the start. Inspect the original chat before retrying.')
                 error = InterruptRejected if method == 'turn/interrupt' else Blocked
@@ -169,6 +184,29 @@ class CodexAppServer:
                 except TimeoutError:
                     process.kill()
                     await process.wait()
+
+    async def account_identity(self):
+        """Use account metadata only. API-key mode exposes no stable user identity."""
+        try:
+            async with asyncio.timeout(min(self.timeout, 15)):
+                async with self._connect(Path.cwd()) as connection:
+                    result = await connection.request('account/read', {})
+        except Blocked as exc:
+            if isinstance(exc.__cause__, (FileNotFoundError, PermissionError)):
+                raise exc.__cause__
+            raise
+        if result.get('requiresOpenaiAuth') is True and result.get('account', False) is None:
+            return None
+        account = result.get('account') or {}
+        if account.get('type') == 'apiKey':
+            return API_KEY_MODE
+        identity = result.get('userId')
+        if account and isinstance(identity, str) and identity:
+            return 'user:' + identity
+        email = account.get('email')
+        if account.get('type') == 'chatgpt' and isinstance(email, str) and email.strip():
+            return 'email:' + hashlib.sha256(email.strip().encode()).hexdigest()
+        raise Blocked('No stable Codex account identity available')
 
     async def create_chat(self, cwd: Path, project_id: str | None = None) -> str:
         # New threads have no resumable rollout until their first turn. Keep the
@@ -335,6 +373,7 @@ Mention preserved excluded inputs in the explanation and Markdown result.
                 if turn.get("status") == "interrupted":
                     raise TurnInterrupted(turn_id)
                 if turn.get("status") == "failed":
+                    _check_authorization(turn.get("error"))
                     raise Blocked(f'Codex turn {turn_id} {turn["status"]}: {turn.get("error")}')
                 return await self._wait_result(connection,chat_id,turn_id)
             finally:
@@ -376,6 +415,7 @@ The integration separately sends your Markdown summary; do not list a duplicate 
                 if turn.get("status") == "interrupted":
                     raise TurnInterrupted(turn_id)
                 if turn.get('status') != 'completed':
+                    _check_authorization(turn.get('error'))
                     raise Blocked(f'Codex turn {turn_id} {turn.get("status")}: {turn.get("error")}')
                 break
         return self._parse_result(final_text,turn_id)
@@ -439,6 +479,11 @@ The integration separately sends your Markdown summary; do not list a duplicate 
         status=found[0].get('status')
         if status not in ('inProgress','completed','interrupted','failed'):
             return TurnObservation(turn_id,'unknown',reason='Codex returned an unknown turn status')
+        try:
+            _check_authorization(found[0].get('error'))
+        except CodexAuthorizationRequired:
+            # Historical errors describe that exact turn, not today's session.
+            return TurnObservation(turn_id, status, reason='Codex authorization failed during this turn.')
         if status!='completed': return TurnObservation(turn_id,status,reason=str(found[0].get('error') or '') or None)
         try:
             entries=await self._items(connection,chat_id,turn_id)

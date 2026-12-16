@@ -5,6 +5,10 @@ import time
 from telethon import errors
 
 
+TELEGRAM_HELP = ('Telegram sign-in required. Restore the original Telegram session or run '
+                 'telegram-codex login-qr with the original account, then telegram-codex start.')
+
+
 class TelegramAuthorizationRequired(ValueError):
     """An owner must sign in before monitoring can resume."""
 
@@ -43,15 +47,16 @@ class TelegramConnection:
             client = self.client_factory()
             try:
                 await client.connect()
-                authorized = await client.is_user_authorized()
+                # is_user_authorized() converts even transient RPC errors to False.
+                authorized = await client.get_me() is not None
                 health.connection(True, authorized)
                 if not authorized:
-                    raise TelegramAuthorizationRequired('Connect the Telegram account interactively before starting the listener')
+                    raise TelegramAuthorizationRequired(TELEGRAM_HELP)
                 await serve(client)
-            except (errors.UnauthorizedError, errors.AuthKeyNotFound) as exc:
+            except (errors.UnauthorizedError, errors.AuthKeyDuplicatedError, TelegramAuthorizationRequired) as exc:
                 health.connection(False, False)
-                raise TelegramAuthorizationRequired('Connect the Telegram account interactively before starting the listener') from exc
-            except (OSError, asyncio.IncompleteReadError, errors.ServerError, errors.TimedOutError):
+                raise TelegramAuthorizationRequired(TELEGRAM_HELP) from exc
+            except (errors.AuthKeyNotFound, OSError, asyncio.IncompleteReadError, errors.ServerError, errors.TimedOutError):
                 pass
             finally:
                 await client.disconnect()

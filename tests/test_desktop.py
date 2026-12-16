@@ -58,7 +58,10 @@ class DesktopQueueTests(unittest.IsolatedAsyncioTestCase):
         from telegram_integration.codex import CodexAppServer
         script = self.root/'peer.py'
         script.write_text(SERVER.replace('loaded=False', 'loaded=False\nchecked=False')
+            .replace("Path('server.pid')", "Path(__file__).with_suffix('.pid')")
             .replace("elif method=='thread/turns/list':", """
+    elif method=='account/read':
+        result={'account':{'type':'chatgpt'}, 'userId':'desktop-owner'}
     elif method=='thread/read':
         active=checked and sys.argv[-1]=='competing'
         result={'thread':{'id':'chat-actual','cwd':str(Path.cwd()),'projectId':'server-help',

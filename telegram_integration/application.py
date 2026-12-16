@@ -8,6 +8,7 @@ import stat
 import uuid
 from dataclasses import asdict, replace
 from pathlib import Path
+from .authorization import TELEGRAM_ERRORS, require_sign_in, CodexAuthorizationRequired
 from . import interruption
 from .contracts import TurnInterrupted, Blocked, ChatBusy, StartRefused, CodexAdapter, TelegramAdapter, TaskInput
 from .attachments import owned_directory, family, digest, validate_evidence, FAMILIES
@@ -252,6 +253,11 @@ class Application:
                             await self.codex.aclose()
                 finally:
                     fcntl.flock(ownership,fcntl.LOCK_UN)
+        except TELEGRAM_ERRORS:
+            pause = require_sign_in(self.db, 'telegram')
+            if action != 'dispatch_pending':
+                pause['status'] = 'blocked'
+            return pause
         except Exception as exc:
             if action in ('configure','monitor_enable') and isinstance(exc, (OSError, asyncio.IncompleteReadError)):
                 return {'status':'blocked','reason':'Telegram access check unavailable','transient':True}
@@ -871,6 +877,12 @@ class Application:
             self._save(task)
             result = await self._start_captured(task,text,inputs)
             await self._finish_result(task,result,inputs)
+        except (CodexAuthorizationRequired, *TELEGRAM_ERRORS) as exc:
+            service = 'codex' if isinstance(exc, CodexAuthorizationRequired) else 'telegram'
+            pause = require_sign_in(self.db, service)
+            task.update(status='blocked', reason=pause['reason'])
+            self._save(task)
+            return dict(task, service=service, sign_in=True)
         except TurnInterrupted as exc:
             await interruption.stopped(self, task, exc.turn_id)
         except ChatBusy:

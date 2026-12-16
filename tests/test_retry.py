@@ -272,6 +272,23 @@ class RetryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('input', self.sent[-1][2].lower())
         self.assertEqual(self.starts, [])
 
+    async def test_saved_retry_waits_for_both_original_accounts(self):
+        from unittest.mock import AsyncMock
+        self.codex.account_identity = AsyncMock(return_value='original-user')
+        await self.dispatch()
+        await self.command()
+        await self.restart()
+        self.telegram.self_id = AsyncMock(return_value=78)
+        self.assertIn('login-qr', (await self.dispatch())['reason'])
+        self.assertEqual(len(self.starts), 1)
+        self.telegram.self_id = self.self_id
+        self.codex.account_identity.return_value = 'changed-user'
+        self.assertIn('codex login', (await self.dispatch())['reason'])
+        self.assertEqual(len(self.starts), 1)
+        self.codex.account_identity.return_value = 'original-user'
+        self.assertEqual((await self.dispatch())['run'], 2)
+        self.assertEqual(len(self.starts), 2)
+
     async def test_cancel_during_retry_interrupts_only_the_new_attempt(self):
         from telegram_integration.contracts import TurnInterrupted
 

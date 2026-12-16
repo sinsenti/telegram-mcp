@@ -2,6 +2,7 @@
 import asyncio
 import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import telethon
 from telegram_integration import catalog, codex, telegram
@@ -19,7 +20,7 @@ class Client:
     async def disconnect(self):
         Path('disconnected').write_text(str(os.getpid()))
 
-    async def is_user_authorized(self): return True
+    async def get_me(self): return SimpleNamespace(id=77)
     def add_event_handler(self, *args): pass
     def remove_event_handler(self, *args): pass
     async def catch_up(self): pass

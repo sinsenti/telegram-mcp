@@ -10,7 +10,8 @@ from .catalog import CodexProjectCatalog
 from .codex import CodexAppServer
 from .diagnostics import Diagnostics
 from .telegram import TelethonAdapter
-from .reconnection import TelegramConnection, watch_connectivity
+from .reconnection import TelegramConnection, watch_connectivity, TelegramAuthorizationRequired, TELEGRAM_HELP
+from .authorization import check_telegram
 from .health import ListenerHealth
 
 async def deliver(application, event, account_id, kind='new_message'):
@@ -24,7 +25,12 @@ async def deliver(application, event, account_id, kind='new_message'):
 
 async def listen(application, client, *, sync_references=True, health=None, diagnostics=None,
                  connection=None, sleep=asyncio.sleep):
-    record = diagnostics.record if diagnostics is not None else lambda *_: None
+    revoked = asyncio.Event()
+    def record(action, outcome):
+        if outcome.get('service') == 'telegram' and outcome.get('sign_in'):
+            revoked.set()
+        if diagnostics is not None:
+            diagnostics.record(action, outcome)
     account=await application.telegram.self_id()
     ready=asyncio.Event()
     async def receive(event):
@@ -53,7 +59,7 @@ async def listen(application, client, *, sync_references=True, health=None, diag
             outcome=await application.handle({'action':'dispatch_pending'})
             record('dispatch_pending', outcome)
             if health: health.activity('dispatch')
-            await sleep(0.25)
+            await sleep(30 if outcome.get('service') == 'codex' else 0.25)
     async def refresh():
         while True:
             await sleep(30)
@@ -72,6 +78,8 @@ async def listen(application, client, *, sync_references=True, health=None, diag
     try:
         outcome=await application.handle({'action':'monitor_enable'})
         record('monitor_enable', outcome)
+        if outcome.get('service') == 'telegram' and outcome.get('sign_in'):
+            raise TelegramAuthorizationRequired(TELEGRAM_HELP)
         if outcome.get('transient'): raise ConnectionError()
         if outcome['status']!='monitoring':
             raise ValueError('Monitoring activation failed; inspect status before retrying')
@@ -84,7 +92,17 @@ async def listen(application, client, *, sync_references=True, health=None, diag
         restart('refresh')
         if health:
             health.workers_started(application.codex, restart=restart, **tasks)
-        await client.run_until_disconnected()
+        disconnected = asyncio.create_task(client.run_until_disconnected())
+        expired = asyncio.create_task(revoked.wait())
+        try:
+            await asyncio.wait((disconnected, expired), return_when=asyncio.FIRST_COMPLETED)
+            if revoked.is_set():
+                raise TelegramAuthorizationRequired(TELEGRAM_HELP)
+            await disconnected
+        finally:
+            disconnected.cancel()
+            expired.cancel()
+            await asyncio.gather(disconnected, expired, return_exceptions=True)
     finally:
         if health: health.workers_stopped()
         for task in tasks.values(): task.cancel()
@@ -112,6 +130,7 @@ async def run(args, *, connection=None):
         async def serve(client):
             application=Application(local/'state.sqlite',local/'tasks',TelethonAdapter(client),CodexAppServer(),catalog=CodexProjectCatalog())
             try:
+                await check_telegram(application)
                 if args.folder_id is not None:
                     result=await application.handle({'action':'configure','folder_id':args.folder_id})
                     if result.get('transient'): raise ConnectionError()

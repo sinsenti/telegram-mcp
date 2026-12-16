@@ -444,6 +444,8 @@ async def main():
     async def run(*args,**kwargs):
         print('RUNNING',flush=True)
         await asyncio.Event().wait()
+    async def self_id(): return 77
+    telegram.self_id=self_id
     telegram.message=message; codex.run=run
     app=Application(root/'db',root/'tasks',telegram,codex,catalog=Catalog(root/'real'))
     await app.handle({'action':'dispatch_pending'})
