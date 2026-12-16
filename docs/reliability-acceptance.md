@@ -1,15 +1,16 @@
 # Listener reliability acceptance
 
 [Issue #54](https://github.com/sinsenti/telegram-mcp/issues/54) remains open.
-These are isolated results for `42e9558`. No Telegram account, production
-listener, Desktop window, host connectivity, device alerts or Ubuntu login
-were exercised. **Steering is deferred.** The
+The offline checks and limited live probes below cover different builds.
+The full listener checklist remains outstanding. **Steering is deferred.** The
 [baseline](https://github.com/sinsenti/telegram-mcp/issues/25#issuecomment-7749836424)
 duplicated an instruction on replay. The listener does not advertise or
 dispatch `#steer`.
 
-## Isolated observations
+## Isolated observations at `42e9558`
 
+These checks excluded live Telegram, the production listener, Desktop,
+host connectivity, device alerts and Ubuntu login.
 All 383 tests passed with the project's Python environment and
 `PYTHONPATH=.:tests python -m unittest discover -s tests -v`
 (228 tests at baseline `7cce25b`). The table compares behaviors across
@@ -62,7 +63,7 @@ text and document sends only.
   report disconnection and advise inspecting the outcome before retrying,
   consistent with baseline (0 turns, 0 deliveries). No model ran.
   `test_desktop` exercised loss **after** acceptance and competing starts
-  with substitutes only. A real active server loss remains unverified.
+  with substitutes only. The later CLI probes below cover active server loss.
 
 ## Coordinated live checklist
 
@@ -122,3 +123,49 @@ After reconstruction and two recovery cycles, each case finished only
 request 101 with one turn, one text reply and one document. The edited
 request 102 stayed excluded in the history case. The live checklist and
 #54 remain open.
+
+## Read-only Telegram checks at `66451f1`
+
+The normal listener was stopped. Telethon's `get_me` matched the saved
+owner. The selected group G1 was private with topics enabled.
+`CodexAppServer.account_identity` returned an identity. No Codex Control
+group was designated. Both checks used `TelegramConnection` and the live
+Telegram endpoint. Each had zero turns, zero deliveries and no posts.
+
+| Case | Intervention | Observed recovery |
+| --- | --- | --- |
+| Short disconnect | Explicitly disconnected only the test client. | Reconnected and verified G1 again after 2.09 s. |
+| Prolonged disconnect | Injected test-client `connect()` failures at 1.0, 3.1, 7.1, 15.1, 31.2 and 63.2 s, then injected `network_restored` at 122.1 s. | Verified G1 again at 122.85 s, 0.75 s after the signal. |
+
+Neither case needed owner recovery. Host networking was unchanged. These
+checks leave real network outages, sleep and wake, task recovery, live
+commands, recovery summaries and phone alerts unverified.
+
+## Isolated active CLI baseline at `66451f1`
+
+These observations describe the adapter before the competing-writer fix.
+The adapter launched native Codex CLI 0.177.4 directly with
+`app-server --stdio`, disposable home directories and no credentials.
+Landlock and seccomp restricted networking to a loopback provider stub
+that held the Responses request open. The CLI warned that temporary home
+prevented helper aliases. Each trial started with request R1 in chat C1,
+acceptance of turn T1, a matching `inProgress` event and one provider POST.
+
+- **Active CLI loss, one trial.** The harness sent SIGKILL to its own
+  server during T1. The adapter reported disconnection and advised
+  inspection before retry. Two fresh reads and lookup by request ID
+  reported T1 as interrupted. Those reads alone cannot establish that
+  the turn ended, as the competing starts demonstrated.
+- **Competing starts, three trials.** Two adapters shared a temporary
+  `CODEX_HOME` per trial. A fresh server reported C1 as `notLoaded` and
+  T1 as interrupted while the owner was alive. The CLI rejected R2 at
+  `thread/resume` because C1 already had an active writer. The adapter
+  returned `Blocked` before its busy checks or a second `turn/start`.
+  In two trials the owner then confirmed T1 was still `inProgress` with
+  the POST open. After the harness killed the owner, two fresh reads
+  and request lookup again reported T1 as interrupted in each trial.
+
+Every trial ended with only T1 in history, one POST and zero deliveries.
+There was no retry or manual recovery. Inspect the owning chat before
+retrying when the writer's state is uncertain. These probes excluded
+model execution, listener queue recovery, Desktop and Telegram delivery.
