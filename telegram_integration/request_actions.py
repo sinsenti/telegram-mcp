@@ -2,17 +2,25 @@
 from datetime import datetime, timedelta, timezone
 import time
 
+from . import interruption
 from .contracts import MissingMessage
 
 
 async def cancel_candidates(app, source):
     rows = app.db.execute("""
-        SELECT sequence, message_id FROM trigger_requests
-        WHERE group_id=? AND message_id<? AND status='pending' ORDER BY sequence
+        SELECT sequence, message_id, status, json_extract(data, '$.task_id') FROM trigger_requests
+        WHERE group_id=? AND message_id<? AND status IN ('pending','running','uncertain') ORDER BY sequence
     """, (source.group_id, source.message_id)).fetchall()
     targets = []
-    for sequence, message in rows:
+    for sequence, message, status, task_id in rows:
         if source.reply_to_id not in (None, source.topic_id, message):
+            continue
+        if status != 'pending':
+            target = interruption.active_target(app, task_id)
+            if target and (target['group_id'], target['topic_id'], target['message_id']) == (
+                source.group_id, source.topic_id, message
+            ):
+                targets.append(dict(message_id=message, active=target, label=f'Request {message} (active)'))
             continue
         original = await app.monitoring.read_trigger(source.group_id, message, None)
         if original and original.topic_id == source.topic_id:
@@ -21,6 +29,8 @@ async def cancel_candidates(app, source):
 
 
 async def cancel(app, target):
+    if 'active' in target:
+        return await interruption.request(app, target['active'])
     with app.db:
         changed = app.db.execute("""
             UPDATE trigger_requests SET status='cancelled'

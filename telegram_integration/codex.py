@@ -6,7 +6,7 @@ from pathlib import Path
 from dataclasses import asdict
 from copy import deepcopy
 
-from .contracts import Blocked, RunResult, InputEvidence, TurnObservation, ResultArtifact
+from .contracts import InterruptRejected, TurnInterrupted, Blocked, RunResult, InputEvidence, TurnObservation, ResultArtifact
 
 
 _RESULT_SCHEMA = {
@@ -91,7 +91,8 @@ class _Connection:
             await self.send({'id':request_id,'method':method,'params':params})
             message = await asyncio.wait_for(future,self.timeout)
             if 'error' in message:
-                raise Blocked(f"Codex rejected {method}: {message['error'].get('message','unknown error')}")
+                error = InterruptRejected if method == 'turn/interrupt' else Blocked
+                raise error(f"Codex rejected {method}: {message['error'].get('message','unknown error')}")
             return message['result']
         except TimeoutError as exc:
             raise Blocked('Codex timed out; its external outcome needs inspection before retry.') from exc
@@ -109,7 +110,7 @@ class _Connection:
         if self.failure: raise self.failure
         status=self.turn_lifecycle.get(key)
         if status!='inProgress':
-            raise Blocked(f'Codex turn {turn_id} already {status or "unknown"}; interruption was not sent')
+            raise InterruptRejected(f'Codex turn {turn_id} already {status or "unknown"}; interruption was not sent')
 
     async def next_event(self):
         try:
@@ -324,7 +325,9 @@ Mention preserved excluded inputs in the explanation and Markdown result.
                     observed=await self._observe_on(connection,chat_id,turn_id)
                     if observed.result is not None: return observed.result
                     raise Blocked(observed.reason or 'Completed Codex output is unavailable; inspect the chat.')
-                if turn.get('status') in ('interrupted','failed'):
+                if turn.get("status") == "interrupted":
+                    raise TurnInterrupted(turn_id)
+                if turn.get("status") == "failed":
                     raise Blocked(f'Codex turn {turn_id} {turn["status"]}: {turn.get("error")}')
                 return await self._wait_result(connection,chat_id,turn_id)
             finally:
@@ -363,6 +366,8 @@ The integration separately sends your Markdown summary; do not list a duplicate 
                     final_text = item.get('text')
             if event.get('method') == 'turn/completed' and params.get('turn', {}).get('id') == turn_id:
                 turn = params['turn']
+                if turn.get("status") == "interrupted":
+                    raise TurnInterrupted(turn_id)
                 if turn.get('status') != 'completed':
                     raise Blocked(f'Codex turn {turn_id} {turn.get("status")}: {turn.get("error")}')
                 break
@@ -458,6 +463,6 @@ The integration separately sends your Markdown summary; do not list a duplicate 
     async def interrupt_turn(self, chat_id, cwd, turn_id):
         active=self._active.get(chat_id)
         if active is None or active[0]!=turn_id:
-            raise Blocked('No live owned Codex connection for this exact turn; cross-process interruption is unverified')
+            raise InterruptRejected('No live owned Codex connection for this exact turn; cross-process interruption is unverified')
         await active[1].wait_turn_ready(chat_id,turn_id)
         await active[1].request('turn/interrupt',{'threadId':chat_id,'turnId':turn_id})

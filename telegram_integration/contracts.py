@@ -6,6 +6,16 @@ from typing import Protocol, Callable, Awaitable
 class Blocked(Exception):
     """An action cannot proceed safely; caller receives the reason."""
 
+class InterruptRejected(Blocked):
+    """No matching live owner, or the app-server explicitly refused the interrupt."""
+
+class TurnInterrupted(Blocked):
+    """Codex reported a terminal interruption for this exact turn."""
+
+    def __init__(self, turn_id):
+        self.turn_id = turn_id
+        super().__init__(f"Codex turn {turn_id} interrupted")
+
 class MissingMessage(Blocked):
     """Telegram confirms that the selected message no longer exists."""
 

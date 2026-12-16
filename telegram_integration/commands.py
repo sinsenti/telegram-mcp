@@ -9,7 +9,7 @@ CONTROL_HELP = "#help — Show Codex Control commands."
 
 HELP = """#help — Show these examples.
 #codex Write a greeting — Queue work in this topic.
-#cancel — Cancel a queued request here, or reply to a request with #cancel.
+#cancel — Withdraw queued work or request interruption of an active turn. Reply to a request to target it.
 #link — Choose an existing Codex chat for this topic."""
 
 

@@ -119,7 +119,7 @@ class Monitoring:
                 if request.get('task_id')!=task['task_id']: continue
                 previous=request.get('outcome',{})
                 if previous.get('run',task['run'])!=task['run']: continue
-                status='finished' if task.get('status')=='finished' else 'blocked'
+                status=task['status'] if task.get('status') in ('finished','cancelled') else 'blocked'
                 if task.get('phase') in ('creating_chat','executing'): status='uncertain'
                 request['outcome']=task
                 app.db.execute('UPDATE trigger_requests SET status=?,data=? WHERE sequence=?',(status,json.dumps(request),sequence))
