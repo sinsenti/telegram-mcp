@@ -661,7 +661,12 @@ class Application:
                 project = await self._project(source['group_id'])
                 if project.get('status') == 'project_choice':
                     return project
-                selected = await self._read(source['group_id'],source['message_id'])
+                if c.get('request_sequence') is not None:
+                    selected = await self.monitoring.read_trigger(source['group_id'],source['message_id'],c['source_topic_id'])
+                    if selected is None:
+                        return {'status':'cancelled'}
+                else:
+                    selected = await self._read(source['group_id'],source['message_id'])
                 if selected.topic_id is None:
                     raise Blocked('Project routing requires a Telegram topic')
                 row = self.db.execute('SELECT task_id FROM topic_tasks WHERE group_id=? AND topic_id=?',(source['group_id'],selected.topic_id)).fetchone()
