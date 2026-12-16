@@ -197,16 +197,16 @@ class MonitoringTests(unittest.IsolatedAsyncioTestCase):
         async def listing(project_id,cwd):
             return [{'chat_id':'existing','title':'Existing #codex work','project_id':'server-help','cwd':str(cwd)}]
         self.codex.list_chats=listing
-        texts={101:'#link',102:'1',103:'#codex greet'}
-        async def message(group,identity): return Message(group,identity,texts.get(identity,'#codex generated'),topic_id=2)
+        texts={101:'#link',302:'1',303:'#codex greet'}
+        async def message(group,identity): return Message(group,identity,texts.get(identity,'#codex generated'),topic_id=2,reply_to_id=201 if identity==302 else None)
         self.telegram.message=message
         await self.app.handle({'action':'monitor_enable'})
         choices=await self.app.handle(dict(action='telegram_event',kind='new_message',account_id=77,sender_id=77,group_id=10,message_id=101,text='#link'))
         self.assertEqual(choices['status'],'chat_choice',choices)
         self.assertEqual((await self.event(201))['reason'],'Integration-generated message')
-        linked=await self.app.handle(dict(action='telegram_event',kind='new_message',account_id=77,sender_id=77,group_id=10,message_id=102,text='1'))
+        linked=await self.app.handle(dict(action='telegram_event',kind='new_message',account_id=77,sender_id=77,group_id=10,message_id=302,text='1'))
         self.assertEqual(linked['status'],'linked',linked)
-        await self.event(103)
+        await self.event(303)
         result=await self.app.handle({'action':'dispatch_pending'})
         self.assertEqual((result['status'],result['chat_id']),('finished','existing'))
         self.assertEqual(self.codex.created,[])

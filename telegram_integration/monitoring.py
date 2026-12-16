@@ -4,6 +4,7 @@ from enum import StrEnum
 import json
 import re
 from .authorization import check_codex, check_telegram, TELEGRAM_ERRORS, sign_in_required, renewed, TelegramAuthorizationRequired
+from .routing_commands import RoutingCommands
 from . import commands, request_actions
 from .contracts import Blocked, MissingMessage
 
@@ -17,6 +18,7 @@ class AdmissionDisposition(StrEnum):
 class Monitoring:
     def __init__(self, app):
         self.app=app
+        self.routing=RoutingCommands(app)
         self.recovery_due=False
         self.request_prompts = {}
         app.db.executescript('''
@@ -137,7 +139,8 @@ class Monitoring:
                     'groups':[dict(group_id=r[0],cutoff=r[1],status=r[2]) for r in app.db.execute('SELECT * FROM monitoring_groups')],
                     'requests':[dict(sequence=r[0],group_id=r[1],message_id=r[2],status=r[3],task_id=json.loads(r[4]).get('task_id'),outcome=json.loads(r[4]).get('outcome')) for r in app.db.execute('SELECT sequence,group_id,message_id,status,data FROM trigger_requests ORDER BY sequence')]}
         if c['action'] in ('monitor_enable','monitor_refresh','folder_changed'):
-            if c['action'] == 'monitor_enable':
+            if c['action']=='monitor_enable':
+                self.routing.clear()
                 self.request_prompts.clear()
             folder=app.db.execute("SELECT value FROM settings WHERE key='folder'").fetchone()
             if not folder: raise Blocked('Select a folder before enabling monitoring')
@@ -229,7 +232,7 @@ class Monitoring:
             # Discovery progress and admission are one commit, including harmless context messages.
             with app.db if commit else nullcontext():
                 app.db.execute('INSERT INTO discovery_progress VALUES (?,?) ON CONFLICT(group_id) DO UPDATE SET message_id=MAX(message_id,excluded.message_id)',(group,message))
-                if command in commands.READ_ONLY | commands.REQUEST_ACTIONS and not commit:
+                if command in commands.READ_ONLY | commands.REQUEST_ACTIONS | {'#project'} and not commit:
                     # Catch-up commits observations and cursors together. Drain
                     # after that transaction so a rejected batch never sends.
                     app.db.execute('INSERT OR IGNORE INTO held_events VALUES (?,?,?,?)',
@@ -248,18 +251,8 @@ class Monitoring:
                 result = await request_actions.dispatch(app, c, None)
                 if result is not None:
                     return result
-            if not replay and (command=='#link' or c.get('text','').strip().isdigit()):
-                if app.lock.locked():
-                    return {'status':'held','reason':'Execution is active; resend the chat command after it finishes'}
-                outcome=await app._command(dict(c,action='chat_command'))
-                if outcome.get('status') in ('chat_choice','linked'):
-                    source=await app._read(group,message)
-                    if outcome['status']=='chat_choice':
-                        text='Choose a Codex chat by replying with its number:\n'+'\n'.join(f"{item['choice']}. {item.get('title',item.get('chat_id','Untitled'))}" for item in outcome['choices'])
-                    else:
-                        text='Linked this topic to its selected Codex chat.'
-                    await app._send_generated('text',group,message,text,source.topic_id)
-                return outcome
+            if command == '#project' or (not replay and (command == '#link' or c.get('text','').strip().isdigit())):
+                return await self.routing.handle(c)
             return {'status':'ignored','reason':'Ordinary task context'}
         raise Blocked('Unsupported monitoring command')
 
