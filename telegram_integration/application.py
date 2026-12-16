@@ -432,7 +432,7 @@ class Application:
         # Normalized event admission owns fresh author/generation eligibility. This boundary
         # independently resolves the actual source topic and never scans context.
         text = c.get('text','').strip()
-        if text != '#link' and not (text.isascii() and text.isdecimal()):
+        if text.lower() != '#link' and not (text.isascii() and text.isdecimal()):
             return {'status':'ignored'}
         message = await self._read(int(c['group_id']),int(c['message_id']))
         if message.text.strip() != text:
@@ -440,7 +440,7 @@ class Application:
         if message.topic_id is None:
             raise Blocked('Chat linking requires a Telegram topic')
         normalized = {'group_id':message.group_id,'topic_id':message.topic_id}
-        if text == '#link':
+        if text.lower() == '#link':
             return await self._link(normalized)
         self.db.execute('CREATE TABLE IF NOT EXISTS topic_choices (group_id INTEGER, topic_id INTEGER, choice_id TEXT, PRIMARY KEY(group_id,topic_id))')
         row = self.db.execute('SELECT choice_id FROM topic_choices WHERE group_id=? AND topic_id=?',(message.group_id,message.topic_id)).fetchone()

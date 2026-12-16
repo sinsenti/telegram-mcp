@@ -3,6 +3,7 @@ from contextlib import nullcontext
 from enum import StrEnum
 import json
 import re
+from . import commands
 from .contracts import Blocked, MissingMessage
 
 MARKER = re.compile(r'(?<!\w)#codex(?!\w)', re.IGNORECASE)
@@ -168,7 +169,8 @@ class Monitoring:
             elif app.db.execute("SELECT 1 FROM generated_sends WHERE group_id=? AND status!='confirmed'",(group,)).fetchone():
                 disposition=AdmissionDisposition.HELD
                 reason='Unresolved integration send; waiting for reconciliation'
-            marker=not app.control.is_group(group) and bool(MARKER.search(c.get('text','')))
+            command=commands.command_name(c.get('text',''))
+            marker=not command and not app.control.is_group(group) and bool(MARKER.search(c.get('text','')))
             if reason:
                 if disposition is AdmissionDisposition.HELD:
                     with app.db if commit else nullcontext():
@@ -177,12 +179,20 @@ class Monitoring:
             # Discovery progress and admission are one commit, including harmless context messages.
             with app.db if commit else nullcontext():
                 app.db.execute('INSERT INTO discovery_progress VALUES (?,?) ON CONFLICT(group_id) DO UPDATE SET message_id=MAX(message_id,excluded.message_id)',(group,message))
+                if command in commands.READ_ONLY and not commit:
+                    # Catch-up commits observations and cursors together. Drain
+                    # after that transaction so a rejected batch never sends.
+                    app.db.execute('INSERT OR IGNORE INTO held_events VALUES (?,?,?,?)',
+                                   (group,message,json.dumps(c),'Awaiting command dispatch'))
+                    return {'status':'held'}
                 if marker:
                     cursor=app.db.execute('INSERT OR IGNORE INTO trigger_requests(account_id,group_id,message_id,data,status) VALUES (?,?,?,?,?)',(int(account[0]),group,message,json.dumps(c),'pending'))
                     return {'status':'admitted' if cursor.rowcount else 'duplicate'}
+            if command in commands.READ_ONLY:
+                return await commands.dispatch(app,c)
             if app.control.is_group(group):
                 return {'status':'ignored','reason':'Codex Control is reserved for operations'}
-            if not replay and (c.get('text','').strip()=='#link' or c.get('text','').strip().isdigit()):
+            if not replay and (command=='#link' or c.get('text','').strip().isdigit()):
                 if app.lock.locked():
                     return {'status':'held','reason':'Execution is active; resend the chat command after it finishes'}
                 outcome=await app._command(dict(c,action='chat_command'))
