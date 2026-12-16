@@ -1,0 +1,181 @@
+import asyncio
+import fcntl
+import unittest
+
+import test_monitoring
+from telegram_integration.contracts import Message
+from telegram_integration.diagnostics import Diagnostics
+from telegram_integration.health import ListenerHealth, read_health
+from telegram_integration.listener import listen
+
+
+class Client:
+    def add_event_handler(self, *args): pass
+    def remove_event_handler(self, *args): pass
+    async def catch_up(self): pass
+    async def run_until_disconnected(self): await asyncio.Future()
+
+
+class WorkerRecovery(unittest.IsolatedAsyncioTestCase):
+    self_id = test_monitoring.MonitoringTests.self_id
+    latest = test_monitoring.MonitoringTests.latest
+
+    async def asyncSetUp(self):
+        await test_monitoring.MonitoringTests.asyncSetUp(self)
+        self.addAsyncCleanup(test_monitoring.MonitoringTests.asyncTearDown, self)
+        lock = (self.root / 'listener.lock').open('w')
+        self.addCleanup(lock.close)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        self.now = 100
+        self.ticks = asyncio.Queue()
+
+        async def tick(seconds):
+            await self.ticks.get()
+            self.now += seconds
+
+        self.health = ListenerHealth(self.root, clock=lambda: self.now, sleep=tick)
+        self.health.connection(True, True)
+
+        async def page(group, after, limit):
+            if after >= 101:
+                return []
+            return [dict(kind='history_message', group_id=group, message_id=101, sender_id=77,
+                         text='#codex greeting', created_at='2026-01-02T00:00:00+00:00',
+                         edited=False, forwarded=False)]
+
+        self.telegram.history_page = page
+        self.telegram.message = self.message
+
+    async def message(self, group, identity):
+        return Message(group, identity, '#codex greeting', topic_id=2)
+
+    def start(self, **options):
+        tasks = [asyncio.create_task(self.health.watch()),
+                 asyncio.create_task(listen(self.app, Client(), health=self.health, **options))]
+
+        async def stop():
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+        self.addAsyncCleanup(stop)
+
+    async def check(self):
+        self.ticks.put_nowait(None)
+        await asyncio.sleep(0)
+        return read_health(self.root, now=self.now)
+
+    async def test_dispatch_exit_releases_queued_request_once(self):
+        failed = asyncio.Event()
+
+        async def lose_read(group, identity):
+            self.telegram.message = self.message
+            failed.set()
+            raise asyncio.CancelledError
+
+        self.telegram.message = lose_read
+        self.start()
+        await asyncio.wait_for(failed.wait(), 1)
+        report = await self.check()
+        self.assertEqual((report['dispatch'], report['refresh']), ('exited', 'active'))
+        await self.finished()
+
+    async def finished(self):
+        async with asyncio.timeout(1):
+            while True:
+                status = await self.app.handle(dict(action='monitor_status'))
+                if [r['status'] for r in status['requests']] == ['finished']:
+                    break
+                await asyncio.sleep(0)
+        self.assertEqual(len(self.codex.runs), 1)
+
+    async def test_stalled_dispatch_waits_for_cleanup_before_replacement(self):
+        started = asyncio.Event()
+        cleaning = asyncio.Event()
+        release = asyncio.Event()
+
+        async def stalled(group, identity):
+            self.telegram.message = self.message
+            started.set()
+            try:
+                await asyncio.Future()
+            finally:
+                cleaning.set()
+                await release.wait()
+
+        self.telegram.message = stalled
+        self.start()
+        self.addCleanup(release.set)
+        await asyncio.wait_for(started.wait(), 1)
+        self.assertEqual((await self.check())['dispatch'], 'active')
+        self.assertEqual((await self.check())['dispatch'], 'stalled')
+        await asyncio.wait_for(cleaning.wait(), 1)
+        self.assertEqual((await self.check())['dispatch'], 'stalled')
+        await asyncio.sleep(0)
+        self.assertFalse(self.codex.runs)
+        release.set()
+        await asyncio.sleep(0)
+        await self.check()
+        await self.finished()
+
+    async def test_refresh_exit_and_stall_resume_discovery_during_healthy_turn(self):
+        started = asyncio.Event()
+        release = asyncio.Event()
+        runs = []
+        original_run = self.codex.run
+
+        async def hold(*args, **kwargs):
+            runs.append(True)
+            self.codex.active_turn = True
+            started.set()
+            try:
+                await release.wait()
+                return await original_run(*args, **kwargs)
+            finally:
+                self.codex.active_turn = False
+
+        self.codex.run = hold
+        history = self.telegram.history_page
+        failed = asyncio.Event()
+        stalled = asyncio.Event()
+        discovered = asyncio.Event()
+
+        async def page(group, after, limit):
+            if after < 101:
+                return await history(group, after, limit)
+            if not failed.is_set():
+                failed.set()
+                raise asyncio.CancelledError
+            if not stalled.is_set():
+                stalled.set()
+                await asyncio.Future()
+            discovered.set()
+            return [dict(kind='history_message', group_id=group, message_id=102, sender_id=77,
+                         text='#codex greeting', created_at='2026-01-02T00:01:00+00:00',
+                         edited=False, forwarded=False)] if after == 101 else []
+
+        self.telegram.history_page = page
+
+        async def sleep(seconds):
+            if seconds == 30 and not discovered.is_set():
+                await started.wait()
+                return
+            await asyncio.Future()
+
+        self.start(sleep=sleep, sync_references=False, diagnostics=Diagnostics(self.root))
+        await asyncio.wait_for(failed.wait(), 1)
+        self.assertEqual((await self.check())['refresh'], 'exited')
+        await asyncio.wait_for(stalled.wait(), 1)
+        for expected in ('active', 'stalled'):
+            report = await self.check()
+            self.assertEqual((report['dispatch'], report['refresh']), ('active_turn', expected))
+        self.assertEqual(report['worker_attention'], ['refresh'])
+        self.assertIn("refresh_worker failed", (self.root / "logs/listener.log").read_text())
+        await asyncio.sleep(0)
+        await self.check()
+        await asyncio.wait_for(discovered.wait(), 1)
+        status = await self.app.handle(dict(action='monitor_status'))
+        self.assertEqual([r['status'] for r in status['requests']], ['running', 'pending'])
+        self.assertEqual(len(runs), 1)
+        self.assertTrue(self.codex.active_turn)
+        release.set()

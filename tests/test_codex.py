@@ -26,6 +26,8 @@ for line in sys.stdin:
         print(json.dumps({'id':m['id'],'error':{'message':'settings overridden'}}), flush=True)
         continue
     result={}
+    if method=='thread/read':
+        result={'thread':{'id':'chat-actual','cwd':str(Path.cwd()),'status':{'type':'idle'}}}
     if method=='skills/list':
         result={'data':[{'cwd':str(Path.cwd()),'skills':[],'errors':[]}]}
     if method=='thread/start':

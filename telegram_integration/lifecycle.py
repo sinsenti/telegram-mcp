@@ -1,15 +1,20 @@
 """One detached session per state directory, with no login registration."""
 import asyncio
 import fcntl
+import json
 import os
 from pathlib import Path
+import select
 import signal
 import subprocess
 from contextlib import contextmanager
 import sys
+import tempfile
+import time
 from types import SimpleNamespace
 
 from . import listener
+from .health import STABLE_RUNTIME
 
 
 def _claim(file):
@@ -77,17 +82,20 @@ async def manage(local, mode, config, debug):
         # Inherit the session lock across exec, so even simultaneous starts
         # can only launch a single process.
         with _control(local) as control:
+            _publish(local, 'running', 0)
             child = subprocess.Popen(
-                [sys.executable, '-m', __name__, str(local), str(session.fileno()), str(control), str(int(debug))],
+                [sys.executable, '-m', __name__, 'supervise', str(local), str(session.fileno()), str(control), str(int(debug))],
                 env={**os.environ, 'TELEGRAM_API_ID': config['TELEGRAM_API_ID'],
                      'TELEGRAM_API_HASH': config['TELEGRAM_API_HASH']},
                 start_new_session=True, pass_fds=(session.fileno(), control),
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
-        return f'Listener process started (PID {child.pid}). Check health for readiness.'
+        return f'Listener supervisor started (PID {child.pid}). Check health for readiness.'
 
 
 async def serve(args, control):
+    if select.select([control], [], [], 0)[0]:
+        return
     loop = asyncio.get_running_loop()
     task = asyncio.create_task(listener.run(args))
 
@@ -107,10 +115,87 @@ async def serve(args, control):
         loop.remove_signal_handler(signal.SIGTERM)
 
 
+async def run_worker(local, debug, stop):
+    # EOF requests graceful shutdown even if the supervisor itself dies.
+    reader, writer = os.pipe()
+    try:
+        try:
+            child = await asyncio.create_subprocess_exec(
+                sys.executable, '-m', 'telegram_integration.lifecycle', 'listen',
+                str(local), str(reader), str(int(debug)),
+                start_new_session=True, pass_fds=(reader,),
+            )
+        finally:
+            os.close(reader)
+        shutdown = asyncio.create_task(stop.wait())
+        exited = asyncio.create_task(child.wait())
+        await asyncio.wait((shutdown, exited), return_when=asyncio.FIRST_COMPLETED)
+        shutdown.cancel()
+    finally:
+        os.close(writer)
+    return await exited
+
+
+def _publish(local, state, failures):
+    try:
+        with tempfile.NamedTemporaryFile('w', dir=local, delete=False) as output:
+            json.dump(dict(state=state, failures=failures, since=time.monotonic()), output)
+        os.replace(output.name, local / 'supervisor.json')
+    except OSError:
+        pass  # Lost diagnostics must not stop recovery.
+
+
+async def supervise(local, debug, control, *, worker=run_worker, clock=time.monotonic,
+                    sleep=asyncio.sleep):
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    def shutdown():
+        loop.remove_reader(control)
+        stop.set()
+
+    loop.add_reader(control, shutdown)
+    loop.add_signal_handler(signal.SIGTERM, shutdown)
+    try:
+        failures = 0
+        retry_seconds = 1
+        while not stop.is_set() and not select.select([control], [], [], 0)[0]:
+            started = clock()
+            _publish(local, 'running', failures)
+            try:
+                code = await worker(local, debug, stop)
+            except OSError:
+                code = None  # Failure to launch also needs backoff.
+            if stop.is_set() or code == os.EX_NOPERM:  # Authorization requires owner action.
+                return
+            if clock() - started >= STABLE_RUNTIME:
+                failures = 0
+                retry_seconds = 1
+            failures += 1
+            _publish(local, 'crash_loop' if failures >= 3 else 'backoff', failures)
+            delay = asyncio.create_task(sleep(retry_seconds))
+            retry_seconds = min(300, 2 * retry_seconds)
+            stopping = asyncio.create_task(stop.wait())
+            try:
+                await asyncio.wait((delay, stopping), return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                delay.cancel()
+                stopping.cancel()
+                await asyncio.gather(delay, stopping, return_exceptions=True)
+    finally:
+        loop.remove_reader(control)
+        loop.remove_signal_handler(signal.SIGTERM)
+
+
 if __name__ == '__main__':
-    directory, lock_fd, control_fd, debug = sys.argv[1:]
-    os.set_inheritable(int(lock_fd), False)
-    os.set_inheritable(int(control_fd), False)
-    options = SimpleNamespace(state_directory=Path(directory), folder_id=None,
-                              sync_references=True, debug=bool(int(debug)))
-    asyncio.run(serve(options, int(control_fd)))
+    if sys.argv[1] == 'supervise':
+        directory, lock_fd, control_fd, debug = sys.argv[2:]
+        os.set_inheritable(int(lock_fd), False)
+        os.set_inheritable(int(control_fd), False)
+        asyncio.run(supervise(Path(directory), bool(int(debug)), int(control_fd)))
+    else:
+        directory, control_fd, debug = sys.argv[2:]
+        os.set_inheritable(int(control_fd), False)
+        options = SimpleNamespace(state_directory=Path(directory), folder_id=None,
+                                  sync_references=True, debug=bool(int(debug)))
+        asyncio.run(serve(options, int(control_fd)))
