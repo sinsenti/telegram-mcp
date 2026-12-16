@@ -247,6 +247,8 @@ class Application:
                 finally:
                     fcntl.flock(ownership,fcntl.LOCK_UN)
         except Exception as exc:
+            if action in ('configure','monitor_enable') and isinstance(exc, (OSError, asyncio.IncompleteReadError)):
+                return {'status':'blocked','reason':'Telegram access check unavailable','transient':True}
             return {'status':'blocked','reason':str(exc)}
 
     async def _send_generated(self, kind, group, *args, operation_key=None, document_sha256=None):

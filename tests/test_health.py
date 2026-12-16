@@ -144,9 +144,8 @@ class LocalHealth(unittest.IsolatedAsyncioTestCase):
             async def disconnect(self):
                 observations.append(read_health(local))
 
-        with patch.dict('os.environ', TELEGRAM_API_ID='1', TELEGRAM_API_HASH='fixture'), \
-                patch('telegram_integration.listener.TelegramClient', return_value=Client()), \
-                self.assertRaises(ValueError):
-            await run(SimpleNamespace(state_directory=local))
+        from telegram_integration.reconnection import TelegramConnection, TelegramAuthorizationRequired
+        with self.assertRaises(TelegramAuthorizationRequired):
+            await run(SimpleNamespace(state_directory=local), connection=TelegramConnection(Client))
         self.assertEqual(observations[0]['authorization'], 'unauthorized')
         self.assertEqual(read_health(local)['listener'], 'stopped')
