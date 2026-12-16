@@ -1,0 +1,143 @@
+"""Local listener observations. Reading health never starts an adapter."""
+import asyncio
+from contextlib import closing
+import fcntl
+import json
+import os
+import shutil
+import sqlite3
+import tempfile
+import time
+
+
+CHECK_INTERVAL = 60
+STALE_AFTER = 120
+
+
+def _listener(local):
+    try:
+        with (local / 'listener.lock').open('rb') as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return 'running'
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return 'unknown'
+    return 'stopped'
+
+
+def _snapshot(local):
+    try:
+        data = json.loads((local / 'health.json').read_text())
+        if isinstance(data, dict) and isinstance(data.get('checked_at'), (int, float)):
+            return data
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def _blockers(local, stopped):
+    database = (local / 'state.sqlite').absolute().as_uri() + '?mode=ro'
+    try:
+        with closing(sqlite3.connect(database, uri=True, timeout=0.1)) as db:
+            return dict(db.execute("""
+                WITH pending AS (
+                    SELECT json_extract(data, '$.status') AS status,
+                           json_extract(data, '$.phase') AS phase FROM tasks
+                ), blockers AS (
+                    SELECT CASE
+                        WHEN status = 'paused' THEN 'paused'
+                        WHEN phase = 'reporting' THEN 'delivery'
+                        WHEN phase IN ('executing', 'creating_chat') THEN 'execution'
+                        ELSE 'attention'
+                    END AS reason FROM pending
+                    WHERE phase IS NOT NULL AND status NOT IN ('linked', 'finished')
+                        AND (? OR status IN ('paused', 'blocked'))
+                    UNION ALL
+                    SELECT 'request' FROM trigger_requests
+                    WHERE (status = 'uncertain' OR (? AND status = 'running'))
+                        AND json_extract(data, '$.task_id') IS NULL
+                )
+                SELECT reason, COUNT(*) FROM blockers GROUP BY reason
+            """, (stopped, stopped)))
+    except sqlite3.Error:
+        return 'unknown'
+
+
+def read_health(local, *, now=None):
+    listener = _listener(local)
+    data = _snapshot(local)
+    now = time.time() if now is None else now
+    fresh = data and 0 <= now - data['checked_at'] < STALE_AFTER
+    report = dict(listener=listener, checked_at=data.get('checked_at'),
+                  snapshot='fresh' if fresh else 'stale' if data else 'unknown',
+                  last_sync=data.get('last_sync'))
+    for key in ('connection', 'authorization', 'dispatch', 'refresh', 'codex'):
+        report[key] = data.get(key, 'unknown') if fresh and listener == 'running' else 'unknown'
+    if listener == 'stopped':
+        report['connection'] = 'disconnected'
+    report['recovery_blockers'] = _blockers(local, listener == 'stopped')
+    return report
+
+
+class ListenerHealth:
+    def __init__(self, local, *, clock=time.time, sleep=asyncio.sleep):
+        self.local = local
+        self.clock = clock
+        self.sleep = sleep
+        self.workers = {}
+        self.activity_at = {}
+        self.codex = None
+        self.data = dict(last_sync=_snapshot(local).get('last_sync'))
+        self.check()
+
+    def connection(self, connected, authorized=None):
+        self.data['connection'] = 'connected' if connected else 'disconnected'
+        self.data['authorization'] = {True: 'authorized', False: 'unauthorized',
+                                      None: 'unknown'}[authorized]
+        self.check()
+
+    def synced(self):
+        self.data['last_sync'] = self.clock()
+        self.check()
+
+    def workers_started(self, codex, **workers):
+        self.codex = codex
+        self.workers = workers
+        for name in workers:
+            self.activity(name)
+        self.check()
+
+    def workers_stopped(self):
+        for name in self.workers:
+            self.data[name] = 'stopped'
+        self.workers.clear()
+        self.codex = None
+        self.check()
+
+    def activity(self, name):
+        self.activity_at[name] = self.clock()
+
+    async def watch(self):
+        while True:
+            await self.sleep(CHECK_INTERVAL)
+            self.check()
+
+    def check(self):
+        self.data['checked_at'] = self.clock()
+        self.data['codex'] = 'installed' if shutil.which('codex') else 'unavailable'
+        for name, task in self.workers.items():
+            if task.done():
+                status = 'exited'
+            elif name == 'dispatch' and getattr(self.codex, 'active_turn', False):
+                status = 'active_turn'
+                self.data['codex'] = 'active'
+            elif self.data['checked_at'] - self.activity_at[name] >= STALE_AFTER:
+                status = 'stalled'
+            else:
+                status = 'active'
+            self.data[name] = status
+        with tempfile.NamedTemporaryFile('w', dir=self.local, delete=False) as output:
+            json.dump(self.data, output)
+        os.replace(output.name, self.local / 'health.json')
