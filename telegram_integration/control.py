@@ -55,6 +55,7 @@ class ControlGroup:
             raise Blocked('Codex Control is reserved for operations')
 
     def mark_unverified(self):
+        self.app.reviews.invalidate()
         setting = self._setting()
         reason = 'Check Codex folder access and private owner-only membership for Codex Control'
         if setting and setting['status'] != 'blocked':
@@ -78,6 +79,8 @@ class ControlGroup:
             raise Blocked(self.mark_unverified())
         if setting['status'] != 'verified':
             self._save(dict(group_id=group, account_id=owner, status='verified'))
+
+        return owner
 
     async def send(self, text, *, operation_key, message_id=None, topic_id=None):
         group = self._setting().get('group_id')
