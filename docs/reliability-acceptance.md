@@ -453,3 +453,21 @@ state. Gaps include prolonged host network loss, live private control
 summary delivery, a Desktop session never launched since login and
 concurrent Desktop UI input. Suspend was intentionally simulated.
 Sign-in expiry and folder revocation remain separate follow-ups.
+
+### Ten-minute host Wi-Fi outage at `c1f45f4`
+
+The owner disabled Wi-Fi for 610.9 seconds during a scripted turn in a
+private test topic. R1 produced a result 5.02 seconds into the outage.
+Reporting blocked with one saved result. The connection loop measured
+597.84 seconds from detecting disconnection to reverifying access.
+The radio measurement includes the time before detection.
+
+Two network restoration callbacks arrived 8.77 seconds after Wi-Fi was
+enabled. From the first callback, access was reverified in 1.30 seconds,
+the text sent in 4.80 seconds, the document sent in 6.94 seconds and
+the receipt finalized in 7.59 seconds (16.36 seconds after Wi-Fi was
+enabled). Two recovery passes left one execution, one result reply, one
+byte-verified file and one finished receipt. No manual restart or retry
+was needed. This covers prolonged host loss during scripted execution
+and pending delivery. Live model continuity and private control summary
+delivery were outside this run. The regular listener stayed stopped.
