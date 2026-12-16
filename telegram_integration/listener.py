@@ -56,6 +56,16 @@ async def listen(application, client, *, sync_references=True, health=None, diag
             health.synced()
         return outcome
     async def worker():
+        nonlocal startup_pending
+        if startup_pending:
+            recovery = await application.handle({'action': 'recover'})
+            record('recover', recovery)
+            if control:
+                summary = alerts.recovery_notice(application, seconds, discovery, before, recovery) if summarize else None
+                await alerts.notify_control(application, control, health, summary)
+            startup_pending = False
+            if revoked.is_set():
+                return
         while True:
             outcome=await application.handle({'action':'dispatch_pending'})
             record('dispatch_pending', outcome)
@@ -94,11 +104,7 @@ async def listen(application, client, *, sync_references=True, health=None, diag
         record('monitor_catch_up', discovery)
         if summarize:
             before = alerts.request_states(application)
-        recovery = await application.handle({'action':'recover'})
-        record('recover', recovery)
-        if control:
-            summary = alerts.recovery_notice(application, seconds, discovery, before, recovery) if summarize else None
-            await alerts.notify_control(application, control, health, summary)
+        startup_pending = True
         restart('dispatch')
         restart('refresh')
         if health:

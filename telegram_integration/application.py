@@ -262,6 +262,9 @@ class Application:
                                     pause = await check_codex(self)
                                     if pause:
                                         return dict(pause, status="blocked")
+                            if action == 'recover':
+                                async with self.progress.during_dispatch():
+                                    return await self._handle(command)
                             if action == 'dispatch_pending':
                                 async with self.progress.during_dispatch():
                                     return await self.monitoring.dispatch()
