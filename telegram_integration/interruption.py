@@ -1,7 +1,7 @@
 """Owner cancellation of an exact listener execution."""
 from pathlib import Path
 
-from .contracts import InterruptRejected
+from .contracts import InterruptRejected, attempt_identity
 
 
 def active_target(app, task_id):
@@ -10,10 +10,8 @@ def active_target(app, task_id):
     task = app._task(task_id)
     if task.get('phase') != 'executing' or task['status'] == 'paused':
         return None
-    return {key: task.get(key) for key in (
-        'task_id', 'run', 'group_id', 'topic_id', 'message_id', 'chat_id',
-        'client_request_id', 'turn_id',
-    )}
+    return dict(attempt_identity(task), group_id=task['group_id'], topic_id=task['topic_id'],
+                turn_id=task.get('turn_id'))
 
 
 async def request(app, target):

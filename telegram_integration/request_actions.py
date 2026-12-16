@@ -18,7 +18,7 @@ async def cancel_candidates(app, source):
             continue
         if status != 'pending':
             target = interruption.active_target(app, task_id)
-            if target and (target['group_id'], target['topic_id'], target['message_id']) == (
+            if target and (target.get('initiated_by') or 0) < source.message_id and (target['group_id'], target['topic_id'], target['message_id']) == (
                 source.group_id, source.topic_id, message
             ):
                 targets.append(dict(message_id=message, active=target, label=f'Request {message} (active)'))
@@ -97,7 +97,9 @@ async def dispatch(app, event, command):
         prompts[scope] = int(prompt), time.monotonic() + 600, targets
         return {'status': 'request_choice'}
     else:
-        apply = retry if command == '#retry' else cancel
-        text = await apply(app, targets[0])
+        if command == '#retry':
+            text = await retry(app, dict(targets[0], command_id=message))
+        else:
+            text = await cancel(app, targets[0])
     await app._send_generated('text', group, message, text, source.topic_id, operation_key=key)
     return {'status': 'answered'}

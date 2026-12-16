@@ -316,3 +316,26 @@ class RetryTests(unittest.IsolatedAsyncioTestCase):
         await self.app.handle({'action': 'recover'})
         self.assertEqual((await self.dispatch())['status'], 'idle')
         self.assertEqual(sum('Interruption confirmed' in text for _, _, text, _ in self.sent), 1)
+
+    async def test_delayed_actions_cannot_target_a_newer_retry(self):
+        await self.dispatch()
+        await self.command(104)
+        self.success = lambda turn: RunResult('Blocked', 'Still blocked', turn, status='blocked')
+        run = self.codex.run
+        interruptions = []
+
+        async def interrupt(*args):
+            interruptions.append(args)
+
+        async def delayed(*args, **kwargs):
+            result = await run(*args, **kwargs)
+            await self.command(102, '#cancel')
+            return result
+
+        self.codex.interrupt_turn = interrupt
+        self.codex.run = delayed
+        await self.dispatch()
+        await self.restart()
+        await self.command(103)
+        await self.dispatch()
+        self.assertEqual((len(interruptions), len(self.starts)), (0, 2))

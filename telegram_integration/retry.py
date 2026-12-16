@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 
 from .authorization import check_codex, check_telegram
-from .contracts import Blocked
+from .contracts import Blocked, attempt_identity
 from .recovery import Recovery
 
 
@@ -20,23 +20,21 @@ async def retry_candidates(app, source):
         if not event.get('task_id') or outcome.get('topic_id') != source.topic_id:
             continue
         task = app._task(event['task_id'])
-        if (task.get('status') != 'blocked' or task['run'] != outcome.get('run')
+        if (task.get('initiated_by', 0) >= source.message_id
+                or task.get('status') != 'blocked' or task['run'] != outcome.get('run')
                 or task['message_id'] != event['message_id']):
             continue
         uncertain = task.get('phase') == 'executing'
         label = f"Request {task['message_id']}, attempt {task['run']}"
         if uncertain:
             label += ' — Check the original chat first. Retrying an uncertain turn can duplicate work.'
-        targets.append(dict(sequence=sequence, task_id=task['task_id'], run=task['run'],
-                            message_id=task['message_id'], chat_id=task['chat_id'],
-                            client_request_id=task.get('client_request_id'), label=label, confirm=uncertain))
+        targets.append(dict(attempt_identity(task), sequence=sequence, label=label, confirm=uncertain))
     return targets
 
 
 def matches(task, target):
     return task['status'] == 'blocked' and all(
-        task.get(key) == target.get(key)
-        for key in ('task_id', 'run', 'message_id', 'chat_id', 'client_request_id')
+        value == target.get(key) for key, value in attempt_identity(task).items()
     )
 
 
@@ -139,6 +137,7 @@ async def dispatch_retry(app):
         return await refuse(app, sequence, task, 'Original request withdrawn. No retry started.')
     try:
         attempt = new_attempt(task)
+        attempt['initiated_by'] = target.get('command_id', task['message_id'])
         recovery.snapshot(attempt)
         recovery.inputs(attempt)
     except (Blocked, OSError, KeyError):

@@ -147,3 +147,9 @@ class CodexAdapter(Protocol):
     async def observe_turn(self, chat_id: str, cwd: Path, turn_id: str) -> TurnObservation: ...
     async def find_turn(self, chat_id: str, cwd: Path, client_request_id: str) -> TurnObservation: ...
     async def interrupt_turn(self, chat_id: str, cwd: Path, turn_id: str) -> None: ...
+
+
+def attempt_identity(task):
+    return {key: task.get(key) for key in (
+        'task_id', 'run', 'message_id', 'chat_id', 'client_request_id', 'initiated_by',
+    )}
