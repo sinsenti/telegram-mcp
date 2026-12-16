@@ -18,6 +18,37 @@ class KnownRecoveryTests(unittest.IsolatedAsyncioTestCase):
         await self.app.close(); self.app=self.construct()
     async def asyncTearDown(self):
         await self.app.close(); self.tmp.cleanup()
+    async def refresh_dispatch(self):
+        async def account(): return 77
+        async def latest(group): return 100
+        self.telegram.self_id=account; self.telegram.latest_message_id=latest
+        self.assertEqual((await self.app.handle({'action':'monitor_refresh'}))['status'],'monitoring')
+        return await self.app.handle({'action':'dispatch_pending'})
+
+    async def test_partial_delivery_waits_for_original_snapshot_across_refreshes(self):
+        self.telegram.lose='document'
+        first=await self.app.handle(dict(action='task',destination='test',group_id=10,message_id=42))
+        self.assertEqual(first['phase'],'reporting')
+        self.assertEqual(first['report_ids'],['500'])
+        original=dict(self.telegram.remote)
+        snapshot=Path(first['folder'])/'input-1.txt'
+        saved=snapshot.read_bytes()
+        snapshot.write_text('Changed instructions')
+        await self.restart()
+        await self.refresh_dispatch()
+        status=dict(action='status',task_id=first['task_id'])
+        blocked=await self.app.handle(status)
+        self.assertEqual(blocked['status'],'blocked')
+        self.assertIn('snapshot changed',blocked['reason'])
+        snapshot.write_bytes(saved)
+        await self.refresh_dispatch()
+        await self.refresh_dispatch()
+        finished=await self.app.handle(status)
+        self.assertEqual(finished['status'],'finished',finished)
+        self.assertEqual(finished['report_ids'],['500','501'])
+        self.assertEqual({k:v for k,v in self.telegram.remote.items() if v[2]==42},original)
+        self.assertEqual(len(self.codex.runs),1)
+
     async def test_completed_reports_recover_once_to_original_source(self):
         first=await self.app.handle(dict(action='task',destination='test',group_id=10,message_id=42))
         self.assertEqual(first['phase'],'reporting',first)
@@ -47,6 +78,12 @@ class KnownRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.app=Application(self.root/'db',self.root/'tasks',self.telegram,self.codex,catalog=self.catalog)
         async def observe(chat,cwd): return dict(chat_id=chat,cwd=str(cwd),project_id='server-help')
         self.codex.observe_chat=observe
+        original_projects=self.catalog.projects
+        self.catalog.projects=()
+        unavailable=await self.app.handle({'action':'recover'})
+        self.assertEqual(unavailable['status'],'blocked',unavailable)
+        self.assertEqual(unavailable['tasks'][0]['phase'],'terminal_result')
+        self.catalog.projects=original_projects
         recovered=await self.app.handle({'action':'recover'})
         self.assertEqual(recovered['tasks'][0]['status'],'finished',recovered)
         self.assertEqual(len(self.codex.runs),1)
@@ -110,6 +147,7 @@ class KnownRecoveryTests(unittest.IsolatedAsyncioTestCase):
         await self.restart()
         result=await self.app.handle({'action':'recover'})
         self.assertEqual(result['tasks'][0]['status'],'finished',result)
+        await self.refresh_dispatch()
         self.assertEqual(len(remote),1)
         self.assertEqual(result['tasks'][0]['chat_id'],first['chat_id'])
 
@@ -125,6 +163,11 @@ class KnownRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result['tasks'][0]['status'],'blocked',result)
         self.assertEqual(result['tasks'][0]['phase'],'creating_chat')
         self.assertEqual(result['tasks'][0]['codex_create_intent'],first['codex_create_intent'])
+        for _ in range(2):
+            pending=await self.refresh_dispatch()
+            self.assertEqual(pending['status'],'blocked')
+            self.assertIn('inspect',pending['reason'].lower())
+            self.assertIn('chat creation',pending['reason'].lower())
         self.assertEqual(len(created),1)
 
     async def test_completed_malformed_result_remains_terminal_after_repeated_restart(self):
@@ -185,6 +228,28 @@ class KnownRecoveryTests(unittest.IsolatedAsyncioTestCase):
     async def test_failed_turn_does_not_restart(self): await self.observed_terminal_case('failed')
     async def test_unknown_turn_does_not_restart(self): await self.observed_terminal_case('unknown')
 
+    async def test_queue_reflects_late_recovery_after_destination_returns(self):
+        from tests.test_routing import Telegram, Codex, Catalog
+        from telegram_integration.contracts import Message
+        await self.app.close()
+        self.telegram=Telegram(); self.codex=Codex(); self.catalog=Catalog(self.root)
+        async def message(group,identity): return Message(group,identity,'#codex request',topic_id=2)
+        self.telegram.message=message
+        self.app=Application(self.root/'db',self.root/'tasks',self.telegram,self.codex,catalog=self.catalog)
+        await self.refresh_dispatch()
+        await self.app.handle(dict(action='telegram_event',kind='new_message',group_id=10,message_id=101,
+            account_id=77,sender_id=77,text='#codex request'))
+        original=self.codex.observe_chat
+        async def unavailable(*args): raise ConnectionError('unavailable')
+        self.codex.observe_chat=unavailable
+        first=await self.app.handle({'action':'dispatch_pending'})
+        self.assertEqual(first['phase'],'terminal_result',first)
+        self.codex.observe_chat=original
+        await self.refresh_dispatch()
+        requests=(await self.app.handle({'action':'monitor_status'}))['requests']
+        self.assertEqual([r['status'] for r in requests],['finished'])
+        self.assertEqual(len(self.codex.runs),1)
+
     async def test_queue_order_and_task_binding_survive_worker_crash_and_recovery(self):
         import asyncio
         from types import SimpleNamespace
@@ -216,15 +281,34 @@ class KnownRecoveryTests(unittest.IsolatedAsyncioTestCase):
         original=(Path(task['folder'])/'context-1.json').read_bytes()
         await self.app.close()
         self.app=Application(self.root/'db',self.root/'tasks',self.telegram,self.codex,catalog=self.catalog)
-        async def observe(chat,cwd,turn): return SimpleNamespace(turn_id=turn,status='completed',result=RunResult('Recovered','First result',turn),reason=None)
+        observations=[]; deliveries=[]
+        async def observe(chat,cwd,turn):
+            observations.append((chat,cwd,turn))
+            if len(observations)<3:
+                return SimpleNamespace(turn_id=turn,status='inProgress',result=None,reason=None)
+            return SimpleNamespace(turn_id=turn,status='completed',result=RunResult('Recovered','First result',turn),reason=None)
+        async def send(group,message,payload,topic):
+            deliveries.append((message,'document' if hasattr(payload,'content') else 'text'))
+            return str(200+len(deliveries))
+        self.telegram.send_text=self.telegram.send_document=send
         self.codex.observe_turn=observe; self.codex.run=normal_run
         result=await self.app.handle({'action':'recover'})
-        self.assertEqual(result['tasks'][0]['status'],'finished',result)
+        self.assertEqual(result['tasks'][0]['phase'],'executing',result)
+        await self.app.handle({'action':'monitor_refresh'})
+        self.assertEqual((await self.app.handle({'action':'dispatch_pending'}))['status'],'blocked')
         after=(await self.app.handle({'action':'monitor_status'}))['requests']
-        self.assertEqual([r['status'] for r in after],['finished','pending'])
+        self.assertEqual([r['status'] for r in after],['uncertain','pending'])
         self.assertEqual([r['sequence'] for r in after],[r['sequence'] for r in before])
         self.assertEqual((Path(task['folder'])/'context-1.json').read_bytes(),original)
+        await self.app.handle({'action':'monitor_refresh'})
         second=await self.app.handle({'action':'dispatch_pending'})
+        self.assertEqual(second['status'],'finished',second)
+        await self.app.handle({'action':'monitor_refresh'})
+        self.assertEqual((await self.app.handle({'action':'dispatch_pending'}))['status'],'idle')
+        self.assertEqual(observations,[(task['chat_id'],project,'first-turn')]*3)
+        self.assertEqual(deliveries,[(101,'text'),(101,'document'),(102,'text'),(102,'document')])
+        requests=(await self.app.handle({'action':'monitor_status'}))['requests']
+        self.assertEqual([r['status'] for r in requests],['finished','finished'])
         self.assertEqual((second['task_id'],second['chat_id'],second['run']),(task['task_id'],task['chat_id'],2))
         self.assertEqual(len(self.codex.created),1)
         self.assertEqual(len(self.codex.runs),2)
@@ -255,8 +339,9 @@ class KnownRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue((Path(task['folder'])/'run-result-1.json').is_file())
         self.telegram.allowed.add(10)
         await self.app.handle({'action':'recover'})
+        await self.refresh_dispatch()
         self.assertEqual((await self.app.handle({'action':'status','task_id':task['task_id']}))['status'],'paused')
-        self.assertEqual(self.telegram.remote,before)
+        self.assertEqual({k:v for k,v in self.telegram.remote.items() if v[2]==42},before)
 
     async def test_captured_attachment_retains_original_file_and_evidence_after_restart(self):
         import asyncio
