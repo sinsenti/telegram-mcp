@@ -56,6 +56,10 @@ async def login_qr(client):
 async def run(args):
     root=Path(args.root).resolve()
     local=root/'.local'
+    if args.mode == 'health':
+        from .health import read_health
+        print(json.dumps(read_health(local)))
+        return
     local.mkdir(mode=0o700,parents=True,exist_ok=True)
     local.chmod(0o700)
     config={**dotenv_values(root/'.env'), **os.environ}
@@ -96,7 +100,7 @@ async def run(args):
 def main():
     parser=argparse.ArgumentParser(description='Local Telegram/Codex manual task integration')
     parser.add_argument('--root',default='.',help='Integration repository root; test tasks are stored inside .local/tasks')
-    parser.add_argument('mode',choices=['login','login-qr','folders','command','mcp'])
+    parser.add_argument('mode',choices=['login','login-qr','folders','command','mcp','health'])
     parser.add_argument('command',nargs='?',help='JSON command; otherwise read command from stdin')
     args=parser.parse_args()
     try:
