@@ -1,0 +1,113 @@
+# Listener reliability acceptance
+
+[Issue #54](https://github.com/sinsenti/telegram-mcp/issues/54) remains open.
+These are isolated results for `42e9558`. No Telegram account, production
+listener, Desktop window, host connectivity, device alerts or Ubuntu login
+were exercised. **Steering is deferred.** The
+[baseline](https://github.com/sinsenti/telegram-mcp/issues/25#issuecomment-7749836424)
+duplicated an instruction on replay. The listener does not advertise or
+dispatch `#steer`.
+
+## Isolated observations
+
+All 383 tests passed with the project's Python environment and
+`PYTHONPATH=.:tests python -m unittest discover -s tests -v`
+(228 tests at baseline `7cce25b`). The table compares behaviors across
+different suites and fault injections. IDs are synthetic and local to each
+row. Deliveries count distinct result messages, excluding progress and
+alerts. A dash means not measured or inapplicable. Recovery needed no
+owner command unless indicated. The harness restored failed dependencies
+and reconstructed application state where noted.
+
+| Fault and evidence | Baseline | Observed outcome and owner guidance | Turns / deliveries |
+| --- | --- | --- | --- |
+| Dispatch exits during read of 101, `test_worker_recovery` | Dispatch stayed down | Health showed exited dispatch and active refresh. Replacement finished 101. A separate stall waited for cleanup. | 1 / — |
+| Refresh exits then stalls during 101, same module | Refresh stayed down | Health identified refresh while dispatch showed an active turn. Discovery resumed with 102 pending and 101 still running. | 1 started / — |
+| Repeated failed connections, `test_reconnection` | SDK gave up after five outer attempts | Listener tolerated 15 failures with a single owner and waits capped at 1,200 simulated seconds. Duplicate connectivity signals woke one retry. | — / — |
+| History unavailable, disposable probe | Original 101 ran once, offline edit 102 excluded | After 40 failed catch-ups and reconstruction, only 101 finished. | 1 / 2 |
+| Trigger unreadable after admission, disposable probe | Blocked indefinitely | 101 stayed pending with no turn. Restored read after reconstruction finished it. In `test_monitoring`, a deleted trigger cancelled and replay of the unavailable one was a duplicate. | 1 / 2 |
+| Active turn surviving restart, `test_known_recovery` | Needed explicit recovery to release queue | Startup and two refreshes observed the same turn three times. On completion 102 followed 101 in the same chat and folder. | 2 / 4 |
+| Access check unavailable after execution, disposable probe | Recovery delivered saved result | 101 blocked with zero sends. Restoring access and reconstructing delivered text and document once across two recovery cycles. | 1 / 2 |
+| Lost text or upload acknowledgment for 42, `test_report_recovery` | Stable send identities | Repeated report reconciliation after restart finished both cases without duplicate remote results. | 1 / 2 per case |
+| Progress 501 deleted or acknowledgment lost, `test_progress` | No receipt check | One receipt sent in each case. Original results survived restart without a replacement receipt. | 1 / 2 per case |
+
+The three disposable probes used the `test_monitoring` application fixture
+with temporary SQLite and task folders. They raised a connection error
+during history, trigger or folder reads respectively. After reopening the
+same state, the history case returned original 101 and edited 102. All
+three ran two cycles of recovery, refresh and dispatch. The adapters counted
+text and document sends only.
+
+### Process and authorization evidence
+
+- `test_lifecycle` closed a real pseudo-terminal after launch with offline
+  adapters. A second start reported an existing owner. Killing the listener
+  led to reconciliation of the one accepted turn for 101. Restart preserved
+  the sequence and binding with 102 pending. Stop during backoff prevented
+  relaunch. Controlled crash waits were 1, 2, 4 and 8 seconds, then 1 after
+  a stable interval. No final delivery was measured in the active stop case.
+- `test_health` distinguished stale, stopped, stalled and active states.
+  A stopped health read left frozen delivery untouched. `test_diagnostics`
+  checked private rotated archives, pruning, filtered output and exclusion
+  of sensitive fields at debug level. Notification sinks were simulated.
+- `test_authorization` verified sign-in guidance, a preserved queue and
+  rejection of changed identities. An expired session still needs interactive
+  sign-in. These were controlled authorization responses.
+- A separate **installed Codex CLI 0.177.4** probe used the default
+  `CodexAppServer` stdio command, temporary empty `HOME` and `CODEX_HOME`,
+  a clean environment and a process filter denying socket creation and
+  connections. The CLI warned that temporary home prevented helper aliases.
+  Account lookup reported signed out. Chat creation succeeded. Terminating
+  only that idle child before its first turn made the retained connection
+  report disconnection and advise inspecting the outcome before retrying,
+  consistent with baseline (0 turns, 0 deliveries). No model ran.
+  `test_desktop` exercised loss **after** acceptance and competing starts
+  with substitutes only. A real active server loss remains unverified.
+
+## Coordinated live checklist
+
+Use an owner-approved window, isolated listener state, an authorized test
+account, disposable project, two test topics and an owner-only Codex Control
+group. Keep other work out of the selected folder. Start each case with a
+unique harmless request and record the queue and health before and after.
+Use a fresh row for each variant. Keep the local identity mapping private.
+If an outcome is uncertain, inspect the original chat and sends before any
+retry. Do not repeat work just to obtain a missing observation.
+
+- [ ] Start manually, close terminal, start again, inspect local health
+  and logs, restart while busy, then stop during backoff. Verify one owner,
+  preserved queue and no relaunch. Lose dispatch and refresh separately
+  while connected. Check that long work survives and discovery resumes.
+- [ ] Cross short (under two minutes) and prolonged (over two minutes)
+  outages with each boundary before admission, after admission before
+  dispatch, during execution and during delivery. Include an ambiguous
+  acknowledgment. Compare a pristine request, an edit adding the marker,
+  a removed marker and deletion. Repeat across sleep and wake. Check
+  deduplication, prompt reconnect, access checks and one private recovery
+  summary only for the longer outage.
+- [ ] Expire each test authorization separately. Inspect sign-in guidance
+  and pending order, then restore the same identity. Remove the test group
+  while queued, running and recovering. Verify no further reads or replies,
+  interruption of owned work and no automatic revival after re-adding.
+- [ ] Compare Desktop never opened, window closed, quit idle and quit
+  mid-turn. Reopen and continue the same chat. Start competing Desktop
+  work in that chat. Separately terminate only the isolated active CLI
+  server and check exact-turn reconciliation or visible uncertainty.
+- [ ] During a turn check owner and non-owner commands, topic status,
+  project queue and private global queue. Try a wrong-topic selection and
+  one past ten minutes. Catch up cancel and retry commands older than five
+  minutes. Confirm only the original target. Check pending and active
+  cancellation, preserved inputs on retry and delivery-only recovery.
+- [ ] Watch one receipt through a minute tick, reconnect and completion.
+  Delete another receipt. Count separate result replies and files. With
+  the phone locked, record visible posts and actual push alerts separately
+  for admission, edits, completion, failure and intervention. Record mute
+  and OS notification settings. Check the local alert separately when
+  Telegram is unavailable. Leave unobserved alerts unknown.
+- [ ] Only if steering is later enabled, verify one consumed instruction
+  on the owned turn, rejection of wrong and stale targets, completion races
+  and lost acknowledgment with restart readback and no replay.
+
+| Build and case | Request / chat / turn aliases | Turn count | Text / files / receipts / alerts | Observed state and guidance | Phone pushes | Manual action and limitations |
+| --- | --- | --- | --- | --- | --- | --- |
+| Pending live run | — | — | — | — | — | — |
