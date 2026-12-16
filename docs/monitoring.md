@@ -36,3 +36,22 @@ The user has authorized these controlled integration tests without per-test appr
 ## Completed first live trigger
 
 The [human-trigger live check](../.scratch/telegram-integration/monitoring-live-test.json) passed: source 35 followed readiness cutoff 32, ran once in the existing linked chat, interpreted its preserved context input, and delivered verified replies 36–37 in the source topic. Replaying the same event returned duplicate; dispatch remained idle. The controlled listener stopped after this verification. Ticket 08 is resolved; full queue, catch-up and uncertain-outcome recovery remain the subsequent tickets.
+
+### Working alongside Codex Desktop
+
+The listener launches its own `codex app-server --stdio` processes. Keep the CLI
+available and signed in with the saved project registered. The window can be
+closed. Reopening Desktop should show the same chat. A Telegram follow-up keeps
+its task folder and uses a separate run.
+
+The oldest request waits when the CLI reports active work in its chat. The
+listener checks history and reads chat metadata again immediately before
+submission. These checks cannot guarantee exclusion across separate servers.
+If a competing start is rejected or the active CLI server disconnects, inspect
+the original chat and let recovery reconcile the saved identity before retrying.
+Closing the Desktop window alone does not establish that a turn stopped.
+
+Offline tests cover a separate stdio process, contention and server exit.
+[Live acceptance](https://github.com/sinsenti/telegram-mcp/issues/25) still needs
+to verify visibility of simultaneous Desktop turns, startup without Desktop,
+quitting idle and mid-turn, and reopening the same chat and continuing.

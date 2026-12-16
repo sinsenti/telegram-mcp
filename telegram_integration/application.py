@@ -8,7 +8,7 @@ import stat
 import uuid
 from dataclasses import asdict
 from pathlib import Path
-from .contracts import Blocked, CodexAdapter, TelegramAdapter, TaskInput
+from .contracts import Blocked, ChatBusy, StartRefused, CodexAdapter, TelegramAdapter, TaskInput
 from .attachments import owned_directory, family, digest, validate_evidence, FAMILIES
 
 class Application:
@@ -561,6 +561,17 @@ class Application:
         output_directory=owned_directory(Path(task['folder'])/'artifacts'/str(task['run']))
         task['output_directory']=str(output_directory)
         self._save(task)
+        route = {}
+        if task.get('project_id'):
+            self._validate_topic_binding(task)
+            projects = await asyncio.to_thread(self.catalog.refresh)
+            roots = [p.roots for p in projects if p.id == task['project_id']]
+            if roots != [(Path(task['cwd']),)] or not Path(task['cwd']).is_dir():
+                raise Blocked('Saved project or working directory changed before start')
+            route['project_id'] = task['project_id']
+            route['allow_legacy'] = (task.get('membership') == 'unique_project_cwd'
+                and sum(str(root) == task['cwd'] for p in projects for root in p.roots) == 1)
+            await self._task_access(task)
         task.update(phase='executing',client_request_id=str(uuid.uuid4()))
         self._save(task)
         async def accepted(turn_id):
@@ -569,8 +580,20 @@ class Application:
             if hasattr(self,'folder_access'):
                 await self.folder_access.interrupt_if_revoked(task)
         prompt=text+'\n\nReturn the result as Markdown in your final answer. Identify blockers explicitly.'
-        return await self.codex.run(task['chat_id'],Path(task.get('cwd',task['folder'])),prompt,
-            inputs=inputs,client_request_id=task['client_request_id'],on_turn_accepted=accepted,output_directory=output_directory)
+        try:
+            return await self.codex.run(task['chat_id'],Path(task.get('cwd',task['folder'])),prompt,
+                inputs=inputs,client_request_id=task['client_request_id'],on_turn_accepted=accepted,output_directory=output_directory,**route)
+        except StartRefused as exc:
+            # Only a pre-submission refusal can release the durable start intent.
+            if task.get('turn_id'):
+                raise Blocked('Accepted Codex turn needs reconciliation') from exc
+            task.pop('client_request_id')
+            if isinstance(exc, ChatBusy):
+                task.update(status='busy', phase='waiting_for_chat', reason=str(exc))
+            else:
+                task.update(status='blocked', phase='start_refused', reason=str(exc))
+            self._save(task)
+            raise
 
     async def _handle(self, c):
         action = c['action']
@@ -680,6 +703,13 @@ class Application:
                           and not task.get('report_blocker')
                           and task.get('placement',{}).get('status') != 'unresolved')
             paused_continuation=(task['status']=='paused' and task.get('chat_id') and task.get('phase') in ('terminal_result','terminal_interrupted','terminal_failed','reporting','complete'))
+            if task.get('phase') in ('waiting_for_chat', 'start_refused'):
+                # Withdrawal (including cancellation outside dispatch) releases
+                # only this run. Preserve its files and continue with a new run.
+                can_continue = not self.db.execute(
+                    "SELECT 1 FROM trigger_requests WHERE group_id=? AND message_id=? "
+                    "AND status IN ('pending','running','uncertain')",
+                    (task['group_id'], task['message_id'])).fetchone()
             if task['status'] not in ('finished','linked') and not can_continue and not paused_continuation:
                 raise Blocked('Task is not finished; inspect its state before continuing or retrying')
             # Follow-ups may choose a new source only inside the same group.
@@ -703,6 +733,9 @@ class Application:
             placement = await self._placement(task)
             if placement['status'] == 'unresolved':
                 raise Blocked('Existing chat no longer belongs to the assigned project: '+placement['reason'])
+            observed = placement['observations'][-1]
+            if (observed.get('status') or {}).get('type') == 'active':
+                return {'status': 'busy', 'reason': 'Codex chat has active work'}
         context = await self._context(task,c.get('context_upper_bound'))
         if c.get('context_upper_bound') is not None and any(m.message_id>c['context_upper_bound'] for m in context.messages):
             raise Blocked('Telegram returned context beyond the request boundary')
@@ -800,6 +833,8 @@ class Application:
             self._save(task)
             result = await self._start_captured(task,text,inputs)
             await self._finish_result(task,result,inputs)
+        except ChatBusy:
+            return task
         except Exception as exc:
             task.update(status='blocked', reason=str(exc))
             if task.get('phase') != 'reporting':

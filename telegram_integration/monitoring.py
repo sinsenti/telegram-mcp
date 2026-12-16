@@ -84,6 +84,7 @@ class Monitoring:
                 previous=request.get('outcome',{})
                 if previous.get('run',task['run'])!=task['run']: continue
                 status='finished' if task.get('status')=='finished' else 'blocked'
+                if task.get('phase') == 'waiting_for_chat': status='pending'
                 if task.get('phase') in ('creating_chat','executing'): status='uncertain'
                 request['outcome']=task
                 app.db.execute('UPDATE trigger_requests SET status=?,data=? WHERE sequence=?',(status,json.dumps(request),sequence))
@@ -308,12 +309,23 @@ class Monitoring:
             claimed=app.db.execute("UPDATE trigger_requests SET status='running',data=? WHERE sequence=? AND status='pending'",(json.dumps(event),sequence)).rowcount
         if not claimed: return {'status':'busy'}
         try:
-            outcome=await app._handle(dict(action='task',group_id=group,message_id=message,scope='topic',destination='project',context_upper_bound=message,request_sequence=sequence))
+            if event.get('task_id'):
+                from .recovery import Recovery
+                task = app._task(event['task_id'])
+                if (task.get('phase') != 'waiting_for_chat' or task.get('status') != 'busy'
+                        or (task['group_id'],task['message_id'],task['topic_id']) != (group,message,trigger.topic_id)):
+                    raise Blocked('Waiting request no longer matches the original task')
+                task.update(phase='captured', status='running')
+                outcome = await Recovery(app).one(task)
+            else:
+                outcome=await app._handle(dict(action='task',group_id=group,message_id=message,scope='topic',destination='project',context_upper_bound=message,request_sequence=sequence))
         except Exception as error:
             outcome={'status':'blocked','reason':str(error)}
         event=json.loads(app.db.execute('SELECT data FROM trigger_requests WHERE sequence=?',(sequence,)).fetchone()[0])
         event['outcome']=outcome
         status='finished' if outcome.get('status')=='finished' else 'blocked'
+        if outcome.get('status') == 'busy':
+            status = 'pending'
         if event.get('task_id'):
             task=app._task(event['task_id'])
             if task.get('status')=='blocked' and task.get('phase') in ('creating_chat','executing'):
