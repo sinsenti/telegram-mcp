@@ -3,8 +3,8 @@ from contextlib import nullcontext
 from enum import StrEnum
 import json
 import re
-from . import commands
 from .routing_commands import RoutingCommands
+from . import commands, request_actions
 from .contracts import Blocked, MissingMessage
 
 MARKER = re.compile(r'(?<!\w)#codex(?!\w)', re.IGNORECASE)
@@ -18,14 +18,51 @@ class Monitoring:
     def __init__(self, app):
         self.app=app
         self.routing=RoutingCommands(app)
+        self.recovery_due=False
+        self.request_prompts = {}
         app.db.executescript('''
             CREATE TABLE IF NOT EXISTS monitoring_groups (group_id INTEGER PRIMARY KEY, cutoff INTEGER, status TEXT);
+            CREATE TABLE IF NOT EXISTS request_commands (id TEXT PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS trigger_requests (sequence INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER, group_id INTEGER, message_id INTEGER, data TEXT, status TEXT, UNIQUE(account_id,group_id,message_id));
             CREATE TABLE IF NOT EXISTS discovery_progress (group_id INTEGER PRIMARY KEY, message_id INTEGER);
             CREATE TABLE IF NOT EXISTS held_events (group_id INTEGER, message_id INTEGER, data TEXT, reason TEXT, PRIMARY KEY(group_id,message_id));
+            CREATE TABLE IF NOT EXISTS control_messages (group_id INTEGER, message_id INTEGER, PRIMARY KEY(group_id,message_id));
             CREATE TABLE IF NOT EXISTS generated_messages (group_id INTEGER, message_id INTEGER, PRIMARY KEY(group_id,message_id));
             CREATE TABLE IF NOT EXISTS generated_sends (id TEXT PRIMARY KEY, group_id INTEGER, status TEXT);
         ''')
+
+    def remember_control(self, group, message, *, commit=True):
+        with self.app.db if commit else nullcontext():
+            self.app.db.execute('INSERT OR IGNORE INTO control_messages VALUES (?,?)', (group, message))
+
+    def is_control(self, group, message):
+        return self.app.db.execute('SELECT 1 FROM control_messages WHERE group_id=? AND message_id=?',
+                                   (group, message)).fetchone() is not None
+
+    def generated(self, group, message):
+        return self.app.db.execute('SELECT 1 FROM generated_messages WHERE group_id=? AND message_id=?',
+                                   (group, message)).fetchone() is not None
+
+    def task_messages(self, messages):
+        """Keep results even when they quote commands. Remember newly seen controls across edits."""
+        selected = []
+        with self.app.db:
+            for item in messages:
+                group, message = item.group_id, item.message_id
+                if self.generated(group, message):
+                    if self.app.outgoing.is_result(group, message):
+                        selected.append(item)
+                    continue
+                if self.is_control(group, message):
+                    continue
+                selection = (item.reply_to_id and item.text.strip().isdecimal()
+                             and self.generated(group, item.reply_to_id)
+                             and not self.app.outgoing.is_result(group, item.reply_to_id))
+                if commands.command_name(item.text) or selection:
+                    self.remember_control(group, message, commit=False)
+                    continue
+                selected.append(item)
+        return tuple(selected)
 
     def requires_recovery(self):
         """Unfinished external Codex work blocks every new execution owner."""
@@ -50,7 +87,7 @@ class Monitoring:
             app.db.execute("UPDATE trigger_requests SET data=? WHERE sequence=? AND status='running'",(json.dumps(request),sequence))
 
     def update_matching_delivery_outcome(self, task):
-        """Finish only the request blocked on delivery of this exact task run."""
+        """Finish only the request blocked on this exact recovered task run."""
         if task.get('status') != 'finished' or task.get('phase') != 'complete':
             return
         app=self.app
@@ -62,7 +99,7 @@ class Monitoring:
                         and previous.get('task_id') == task['task_id']
                         and previous.get('run') == task['run']
                         and previous.get('status') == 'blocked'
-                        and previous.get('phase') == 'reporting'):
+                        and previous.get('phase') in ('captured','terminal_result','reporting')):
                     request['outcome']=task
                     app.db.execute("UPDATE trigger_requests SET status='finished',data=? WHERE sequence=? AND status='blocked'",(json.dumps(request),sequence))
 
@@ -92,7 +129,7 @@ class Monitoring:
     async def handle(self, c, *, replay=False, commit=True, access_checked=False):
         app=self.app
         if c['action']=='monitor_status':
-            return {'status':'monitoring','catchup_uncertainties':[dict(group_id=g,message_id=m,reason=r) for g,m,r in app.db.execute('SELECT * FROM catchup_uncertainties ORDER BY group_id,message_id')],
+            return {'status':'monitoring','control_group':app.control.status(),'catchup_uncertainties':[dict(group_id=g,message_id=m,reason=r) for g,m,r in app.db.execute('SELECT * FROM catchup_uncertainties ORDER BY group_id,message_id')],
                     'catchup_progress':[dict(group_id=g,cutoff=c,message_id=m) for g,c,m in app.db.execute('SELECT * FROM catchup_progress ORDER BY group_id')],
                     'generated_sends':[dict(operation_id=r[0],group_id=r[1],status=r[2]) for r in app.db.execute('SELECT * FROM generated_sends')],
                     'held_events':[dict(group_id=r[0],message_id=r[1],reason=r[2]) for r in app.db.execute('SELECT group_id,message_id,reason FROM held_events')],
@@ -102,6 +139,7 @@ class Monitoring:
         if c['action'] in ('monitor_enable','monitor_refresh','folder_changed'):
             if c['action']=='monitor_enable':
                 self.routing.clear()
+                self.request_prompts.clear()
             folder=app.db.execute("SELECT value FROM settings WHERE key='folder'").fetchone()
             if not folder: raise Blocked('Select a folder before enabling monitoring')
             account=await app.telegram.self_id()
@@ -110,14 +148,20 @@ class Monitoring:
                 raise Blocked('Monitoring state belongs to a different Telegram account; use its original session')
             with app.db:
                 app.db.execute("INSERT OR REPLACE INTO settings VALUES ('monitor_account',?)",(str(account),))
-            groups=await app.telegram.allowed_groups(int(folder[0]))
-            known={row[0] for row in app.db.execute('SELECT group_id FROM monitoring_groups')}
-            known.update(json.loads(row[0])['group_id'] for row in app.db.execute('SELECT data FROM tasks'))
-            for group in known-groups:
-                await app.folder_access.revoke(group,interrupt=False)
-            # Gate every removed group before awaiting any remote interruption.
-            for group in known-groups:
-                await app.folder_access.interrupt_group(group)
+            try:
+                groups=await app.telegram.allowed_groups(int(folder[0]))
+            except Exception:
+                app.control.mark_unverified()
+                raise
+            await app.folder_access.revoke_removed(groups)
+            control = app.control.status().get("group_id")
+            if control is not None:
+                if control in groups:
+                    app.folder_access.enable(control)
+                try:
+                    await app.control.require_access(control)
+                except Blocked:
+                    groups = groups - {control}
             for group in groups:
                 app.folder_access.enable(group)
                 row=app.db.execute('SELECT status FROM monitoring_groups WHERE group_id=?',(group,)).fetchone()
@@ -129,7 +173,9 @@ class Monitoring:
                     with app.db:
                         app.db.execute('INSERT OR REPLACE INTO monitoring_groups VALUES (?,?,?)',(group,cutoff,'readiness_pending'))
                 try:
-                    ready_id=await app._send_generated('text',group,None,'Codex monitoring is ready. Post a fresh #codex request in a topic to start work. Send #help for examples.',None,operation_key=f'readiness:{group}:{cutoff}')
+                    text = ('Codex Control is ready. Send #help for examples.' if app.control.is_group(group)
+                            else 'Codex monitoring is ready. Post a fresh #codex request in a topic to start work. Send #help for examples.')
+                    ready_id=await app._send_generated('text',group,None,text,None,operation_key=f'readiness:{group}:{cutoff}')
                 except Exception:
                     with app.db:
                         app.db.execute("UPDATE monitoring_groups SET status='readiness_uncertain' WHERE group_id=? AND status!='disabled'",(group,))
@@ -141,6 +187,10 @@ class Monitoring:
                     if group not in groups:
                         app.db.execute("UPDATE monitoring_groups SET status='disabled' WHERE group_id=?",(group,))
                         app.db.execute("UPDATE trigger_requests SET status='paused' WHERE group_id=? AND status='pending'",(group,))
+            if c['action']=='monitor_refresh':
+                # Defer the pass to the execution owner. Refresh can occur
+                # during a turn and must not wait on (or close) its adapter.
+                self.recovery_due=True
             return await self.handle({'action':'monitor_status'})
         if c['action']=='telegram_event':
             group=int(c['group_id']); message=int(c['message_id'])
@@ -159,12 +209,16 @@ class Monitoring:
             elif c.get('edited'): reason='Edited history cannot prove the original request marker'
             elif c.get('sender_id')!=int(account[0]) or c.get('account_id')!=int(account[0]): reason='Request is not authored by the connected user'
             elif message<=activation[0]: reason='Message predates readiness'
-            elif app.db.execute('SELECT 1 FROM generated_messages WHERE group_id=? AND message_id=?',(group,message)).fetchone(): reason='Integration-generated message'
+            elif self.generated(group, message): reason='Integration-generated message'
             elif app.db.execute("SELECT 1 FROM generated_sends WHERE group_id=? AND status!='confirmed'",(group,)).fetchone():
                 disposition=AdmissionDisposition.HELD
                 reason='Unresolved integration send; waiting for reconciliation'
             command=commands.command_name(c.get('text',''))
-            marker=not command and bool(MARKER.search(c.get('text','')))
+            if command:
+                self.remember_control(group, message, commit=commit)
+            marker=not command and not app.control.is_group(group) and bool(MARKER.search(c.get('text','')))
+            if marker and self.is_control(group, message):
+                reason = 'Previously observed operational message'
             if reason:
                 if disposition is AdmissionDisposition.HELD:
                     with app.db if commit else nullcontext():
@@ -173,7 +227,7 @@ class Monitoring:
             # Discovery progress and admission are one commit, including harmless context messages.
             with app.db if commit else nullcontext():
                 app.db.execute('INSERT INTO discovery_progress VALUES (?,?) ON CONFLICT(group_id) DO UPDATE SET message_id=MAX(message_id,excluded.message_id)',(group,message))
-                if (command in commands.READ_ONLY or command == '#project') and not commit:
+                if command in commands.READ_ONLY | commands.REQUEST_ACTIONS | {'#project'} and not commit:
                     # Catch-up commits observations and cursors together. Drain
                     # after that transaction so a rejected batch never sends.
                     app.db.execute('INSERT OR IGNORE INTO held_events VALUES (?,?,?,?)',
@@ -184,6 +238,14 @@ class Monitoring:
                     return {'status':'admitted' if cursor.rowcount else 'duplicate'}
             if command in commands.READ_ONLY:
                 return await commands.dispatch(app,c)
+            if app.control.is_group(group):
+                return {'status':'ignored','reason':'Codex Control is reserved for operations'}
+            if command in commands.REQUEST_ACTIONS:
+                return await request_actions.dispatch(app, c, command)
+            if not replay and self.request_prompts and c.get("text", "").strip().isdecimal():
+                result = await request_actions.dispatch(app, c, None)
+                if result is not None:
+                    return result
             if command == '#project' or (not replay and (command == '#link' or c.get('text','').strip().isdigit())):
                 return await self.routing.handle(c)
             return {'status':'ignored','reason':'Ordinary task context'}
@@ -259,9 +321,28 @@ class Monitoring:
         for sequence,data in rows:
             await self.notify_blocker(sequence,json.loads(data))
 
+    async def read_trigger(self, group, message, expected_topic):
+        try:
+            trigger=await self.app._read(group,message)
+        except MissingMessage:
+            return None
+        if not MARKER.search(trigger.text):
+            return None
+        if expected_topic is not None and trigger.topic_id!=expected_topic:
+            raise Blocked('Telegram request moved to a different topic')
+        return trigger
+
     async def dispatch(self):
         app=self.app
         await self.reconcile_blockers()
+        if self.recovery_due:
+            from .recovery import Recovery
+            self.recovery_due=False
+            recovered=await Recovery(app).recover()
+            for task in recovered['tasks']:
+                if task.get('status')!='blocked': continue
+                if task.get('phase') in ('creating_chat','executing') and task.get('owner_guidance'):
+                    return {'status':'blocked','task_id':task['task_id'],'reason':task['owner_guidance']}
         if self.requires_recovery():
             return {'status':'blocked','reason':'A previous request is still running or requires recovery before queued work can start'}
         row=app.db.execute("SELECT sequence,group_id,message_id,data FROM trigger_requests WHERE status='pending' ORDER BY sequence LIMIT 1").fetchone()
@@ -269,19 +350,16 @@ class Monitoring:
         sequence,group,message,data=row
         event=json.loads(data)
         try:
-            await app._access(group)
-            trigger=await app._read(group,message)
-        except MissingMessage:
-            with app.db:
-                app.db.execute("UPDATE trigger_requests SET status='cancelled' WHERE sequence=? AND status='pending'",(sequence,))
-            return {'status':'cancelled'}
+            trigger=await self.read_trigger(group,message,event.get('source_topic_id',event.get('topic_id')))
+        except OSError:
+            return {'status':'pending','reason':'Telegram read unavailable. Retrying the original request.'}
         except Exception as error:
             event['outcome']={'status':'blocked','reason':str(error)}
             with app.db:
                 app.db.execute("UPDATE trigger_requests SET status='blocked',data=? WHERE sequence=? AND status='pending'",(json.dumps(event),sequence))
             await self.notify_blocker(sequence,event)
             return event['outcome']
-        if not MARKER.search(trigger.text):
+        if trigger is None:
             with app.db: app.db.execute("UPDATE trigger_requests SET status='cancelled' WHERE sequence=? AND status='pending'",(sequence,))
             return {'status':'cancelled'}
         event['source_topic_id']=trigger.topic_id
@@ -289,12 +367,21 @@ class Monitoring:
             claimed=app.db.execute("UPDATE trigger_requests SET status='running',data=? WHERE sequence=? AND status='pending'",(json.dumps(event),sequence)).rowcount
         if not claimed: return {'status':'busy'}
         try:
-            outcome=await app._handle(dict(action='task',group_id=group,message_id=message,scope='topic',destination='project',context_upper_bound=message,request_sequence=sequence))
+            outcome=await app._handle(dict(action='task',group_id=group,message_id=message,scope='topic',destination='project',context_upper_bound=message,request_sequence=sequence,source_topic_id=trigger.topic_id))
+        except (ConnectionError, TimeoutError) as error:
+            # Only an unbound claim precedes every external task effect.
+            with app.db:
+                released=app.db.execute(
+                    "UPDATE trigger_requests SET status='pending' WHERE sequence=? AND status='running' AND json_extract(data,'$.task_id') IS NULL",
+                    (sequence,)).rowcount
+            if released:
+                return {'status':'pending','reason':'Telegram read unavailable. Retrying the original request.'}
+            outcome={'status':'blocked','reason':str(error)}
         except Exception as error:
             outcome={'status':'blocked','reason':str(error)}
         event=json.loads(app.db.execute('SELECT data FROM trigger_requests WHERE sequence=?',(sequence,)).fetchone()[0])
         event['outcome']=outcome
-        status='finished' if outcome.get('status')=='finished' else 'blocked'
+        status=outcome['status'] if outcome.get('status') in ('finished','cancelled') else 'blocked'
         if event.get('task_id'):
             task=app._task(event['task_id'])
             if task.get('status')=='blocked' and task.get('phase') in ('creating_chat','executing'):

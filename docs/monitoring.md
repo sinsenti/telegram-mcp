@@ -2,7 +2,9 @@
 
 The local listener and manual transport call the same `Application.handle` boundary. The listener prevents a second listener from owning its state directory. A shared OS execution lock also makes manual CLI/MCP applications and other workers using the same state database return `busy` while execution is active. See [the durable queue](queue.md) for snapshot, withdrawal and unresolved-execution behavior. Admission and observable status remain available during a Codex turn, and only the execution owner closes its Codex connections.
 
-After connecting the existing Telegram account and selecting the intended folder, the runnable entry point is:
+After connecting the existing Telegram account and selecting the intended folder, run `uv run --locked telegram-codex start` from the repository. You can close the terminal. The launch message confirms process creation only. Use `telegram-codex stop` to end the session or `telegram-codex restart` to stop and relaunch with the same state. Shutdown leaves queued requests and unresolved turns in place for recovery. If shutdown times out, check health before trying again. There is no automatic login startup.
+
+For foreground operation or initial folder selection, use the existing listener entry point. End foreground operation with Ctrl+C in that terminal.
 
 ```sh
 uv run --locked --env-file .env python -m telegram_integration.listener --state-directory .local --folder-id 8

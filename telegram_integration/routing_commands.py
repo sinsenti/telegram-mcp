@@ -61,6 +61,7 @@ class RoutingCommands:
             if (not prompt or source.reply_to_id != prompt.message or not token.isascii()
                     or not token.isdecimal() or len(token) > 9 or not 1 <= int(token) <= prompt.count):
                 return {'status': 'ignored'}
+            app.monitoring.remember_control(group, message)
             if monotonic() >= prompt.deadline or prompt.epoch != app.folder_access.state(group)[0]:
                 self.prompts.pop(scope)
                 return {'status': 'ignored'}
