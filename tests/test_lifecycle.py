@@ -2,6 +2,8 @@
 import asyncio
 import os
 import pty
+import re
+import signal
 from pathlib import Path
 import subprocess
 import sys
@@ -10,6 +12,7 @@ import time
 import unittest
 
 from telegram_integration.application import Application
+from telegram_integration.health import read_health
 from test_routing import Telegram, Codex
 
 
@@ -104,3 +107,99 @@ class LifecycleTests(unittest.TestCase):
                          [(r['sequence'], r['task_id']) for r in after])
         self.assertEqual(after[1]['status'], 'pending')
         self.assertEqual(self.wait_for('turns'), 'turn-1\n')
+
+    def test_killed_listener_reconciles_active_turn_once(self):
+        (self.root / 'work').touch()
+        self.cli('start')
+        self.wait_for('turns')
+        first, _ = self.wait_for('connected').split()
+        os.kill(int(first), signal.SIGKILL)
+        self.assertEqual(self.wait_for('observed'), 'actual-chat turn-1')
+        self.assertNotEqual(self.wait_for('connected').split()[0], first)
+        self.assertIn('already', self.cli('start'))
+        self.cli('stop')
+        self.assertEqual(self.wait_for('turns'), 'turn-1\n')
+
+    def wait_for_supervisor(self, state):
+        deadline = time.monotonic() + 5
+        while read_health(self.local)['supervisor'] != state:
+            if time.monotonic() >= deadline:
+                self.fail(f'Timed out waiting for {state}')
+            time.sleep(.025)
+
+    def test_shutdown_stops_listener_and_ends_session(self):
+        started = self.cli('start')
+        pid, _ = self.wait_for('connected').split()
+        os.kill(int(re.search(r'PID (\d+)', started)[1]), signal.SIGTERM)
+        self.assertEqual(self.wait_for('disconnected'), pid)
+        self.wait_for_supervisor('stopped')
+        self.assertIn('already stopped', self.cli('stop'))
+
+    def test_stop_during_backoff_prevents_relaunch(self):
+        self.cli('start')
+        pid, _ = self.wait_for('connected').split()
+        os.kill(int(pid), signal.SIGKILL)
+        self.wait_for_supervisor('backoff')
+        self.assertIn('stopped', self.cli('stop'))
+        self.assertEqual(read_health(self.local)['supervisor'], 'stopped')
+        self.assertEqual(self.wait_for('connected').split()[0], pid)
+
+    def test_restart_clears_previous_crash_diagnostics_at_launch(self):
+        self.cli('start')
+        pid, _ = self.wait_for('connected').split()
+        os.kill(int(pid), signal.SIGKILL)
+        self.wait_for_supervisor('backoff')
+        self.cli('restart')
+        self.assertEqual(read_health(self.local)['crash_count'], 0)
+
+
+class SupervisorTests(unittest.IsolatedAsyncioTestCase):
+    async def test_crashes_back_off_until_stable_and_report_persistent_failure(self):
+        import fcntl
+        from telegram_integration.lifecycle import supervise
+
+        now = 0
+        delays = []
+        reports = []
+
+        async def worker(local, debug, stop):
+            nonlocal now
+            now += 600 if len(delays) == 4 else 1
+            return -signal.SIGKILL
+
+        async def sleep(seconds):
+            nonlocal now
+            delays.append(seconds)
+            reports.append(read_health(local))
+            now += seconds
+            if len(delays) == 5:
+                os.write(writer, b'S')
+                await asyncio.Future()
+
+        with tempfile.TemporaryDirectory() as directory:
+            local = Path(directory)
+            reader, writer = os.pipe()
+            self.addCleanup(os.close, reader)
+            self.addCleanup(os.close, writer)
+            with (local / 'session.lock').open('w') as session:
+                fcntl.flock(session, fcntl.LOCK_EX)
+                await asyncio.wait_for(supervise(local, False, reader, worker=worker,
+                                                 clock=lambda: now, sleep=sleep), 2)
+            self.assertEqual(delays, [1, 2, 4, 8, 1])
+            self.assertEqual([r['supervisor'] for r in reports],
+                             ['backoff', 'backoff', 'crash_loop', 'crash_loop', 'backoff'])
+            self.assertEqual([r['crash_count'] for r in reports], [1, 2, 3, 4, 1])
+            self.assertEqual(read_health(local)['supervisor'], 'stopped')
+
+    async def test_stop_queued_during_startup_prevents_first_launch(self):
+        from telegram_integration.lifecycle import supervise
+
+        async def worker(*args):
+            self.fail('Launched despite a pending stop')
+
+        with tempfile.TemporaryDirectory() as directory:
+            reader, writer = os.pipe()
+            self.addCleanup(os.close, reader)
+            self.addCleanup(os.close, writer)
+            os.write(writer, b'S')
+            await supervise(Path(directory), False, reader, worker=worker)
