@@ -2,7 +2,7 @@
 import json
 from pathlib import Path
 
-from .authorization import check_codex, check_telegram
+from .authorization import CodexAuthorizationRequired, check_codex, check_telegram
 from .contracts import Blocked, attempt_identity
 from .recovery import Recovery
 
@@ -110,6 +110,8 @@ async def dispatch_retry(app):
         if not task.get('chat_id'):
             raise Blocked('Unknown chat')
         await recovery.validate_route(task)
+    except CodexAuthorizationRequired:
+        raise
     except Blocked:
         return await refuse(app, sequence, task, 'Verify the original project and chat before #retry.')
     try:

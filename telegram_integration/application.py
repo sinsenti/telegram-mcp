@@ -531,6 +531,8 @@ class Application:
                 if (canonical or legacy) and observed.get('cwd') == task['cwd']:
                     return {'status':'legacy_cwd_verified_desktop_unverified' if legacy else 'server_verified_desktop_unverified','observations':observations}
                 await asyncio.sleep(0.2)
+            except CodexAuthorizationRequired:
+                raise
             except Exception as error:
                 observations.append({'error':str(error)})
                 break

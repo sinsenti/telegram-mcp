@@ -355,3 +355,36 @@ class RetryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((group, reply, topic), (10, 101, 2))
         self.assertIn('#status', text)
         self.assertNotIn('secret', text)
+
+    async def test_cancel_predating_a_retry_cannot_withdraw_a_desktop_wait(self):
+        from telegram_integration.contracts import ChatBusy
+
+        async def busy(*args, **kwargs):
+            raise ChatBusy('Desktop active')
+
+        await self.dispatch()
+        await self.command(104)
+        run = self.codex.run
+        self.codex.run = busy
+        self.assertEqual((await self.dispatch())['status'], 'busy')
+        await self.command(103, '#cancel')
+        self.codex.run = run
+        self.assertEqual((await self.dispatch())['status'], 'finished')
+        self.assertEqual(len(self.starts), 2)
+
+    async def test_codex_expiry_verifying_placement_preserves_queued_retry(self):
+        from telegram_integration.authorization import CodexAuthorizationRequired
+
+        await self.dispatch()
+        await self.command()
+        observe = self.codex.observe_chat
+
+        async def expired(*args):
+            raise CodexAuthorizationRequired()
+
+        self.codex.observe_chat = expired
+        paused = await self.dispatch()
+        self.assertEqual(paused.get('service'), 'codex')
+        self.codex.observe_chat = observe
+        self.assertEqual((await self.dispatch())['status'], 'finished')
+        self.assertEqual(len(self.starts), 2)

@@ -10,11 +10,14 @@ from .retry import retry, retry_candidates
 
 async def cancel_candidates(app, source):
     rows = app.db.execute("""
-        SELECT sequence, message_id, status, json_extract(data, '$.task_id') FROM trigger_requests
+        SELECT sequence, message_id, status, json_extract(data, '$.task_id'),
+               COALESCE(json_extract(data, '$.outcome.initiated_by'), message_id) FROM trigger_requests
         WHERE group_id=? AND message_id<? AND status IN ('pending','running','uncertain') ORDER BY sequence
     """, (source.group_id, source.message_id)).fetchall()
     targets = []
-    for sequence, message, status, task_id in rows:
+    for sequence, message, status, task_id, initiated_by in rows:
+        if initiated_by >= source.message_id:
+            continue
         if source.reply_to_id not in (None, source.topic_id, message):
             continue
         if status != 'pending':
@@ -26,14 +29,14 @@ async def cancel_candidates(app, source):
             continue
         original = await app.monitoring.read_trigger(source.group_id, message, None)
         if original and original.topic_id == source.topic_id:
-            targets.append(dict(sequence=sequence, message_id=message, status='pending'))
+            targets.append(dict(sequence=sequence, message_id=message, status='pending', initiated_by=initiated_by))
     return targets
 
 
 async def cancel(app, target):
     if 'active' in target:
         return await interruption.request(app, target['active'])
-    if app.monitoring.cancel_pending(target['sequence']):
+    if app.monitoring.cancel_pending(target['sequence'], target['initiated_by']):
         return f"Cancelled queued request {target['message_id']}."
     return f"Request {target['message_id']} is no longer queued. Nothing cancelled."
 

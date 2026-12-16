@@ -348,14 +348,15 @@ class Monitoring:
         for sequence,data in rows:
             await self.notify_blocker(sequence,json.loads(data))
 
-    def cancel_pending(self, sequence):
+    def cancel_pending(self, sequence, initiated_by=None):
         """Withdraw a queued request and release its exact captured run together."""
         with self.app.db as db:
             row = db.execute("""
                 UPDATE trigger_requests SET status='cancelled'
                 WHERE sequence=? AND status='pending'
+                    AND (? IS NULL OR COALESCE(json_extract(data, '$.outcome.initiated_by'), message_id)=?)
                 RETURNING data
-            """, (sequence,)).fetchone()
+            """, (sequence, initiated_by, initiated_by)).fetchone()
             if not row:
                 return False
             request = json.loads(row[0])
