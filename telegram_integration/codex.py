@@ -479,7 +479,11 @@ The integration separately sends your Markdown summary; do not list a duplicate 
         status=found[0].get('status')
         if status not in ('inProgress','completed','interrupted','failed'):
             return TurnObservation(turn_id,'unknown',reason='Codex returned an unknown turn status')
-        _check_authorization(found[0].get('error'))
+        try:
+            _check_authorization(found[0].get('error'))
+        except CodexAuthorizationRequired:
+            # Historical errors describe that exact turn, not today's session.
+            return TurnObservation(turn_id, status, reason='Codex authorization failed during this turn.')
         if status!='completed': return TurnObservation(turn_id,status,reason=str(found[0].get('error') or '') or None)
         try:
             entries=await self._items(connection,chat_id,turn_id)

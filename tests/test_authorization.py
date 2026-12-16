@@ -207,3 +207,15 @@ class AuthorizationTests(unittest.IsolatedAsyncioTestCase):
         self.codex.account_identity = key.account_identity
         self.assertIn('verify', (await self.dispatch())['reason'])
         self.assertEqual(len(self.codex.runs), 1)
+
+    async def test_history_of_failed_auth_turn_is_terminal_after_renewal(self):
+        import sys
+        from telegram_integration.codex import CodexAppServer
+        from test_codex_recovery import SERVER
+        script = self.root/'history.py'
+        script.write_text(SERVER.replace("'id':'wanted-turn','status':'completed'",
+            "'id':'wanted-turn','status':'failed','error':{'codexErrorInfo':'unauthorized','message':'private detail'}"))
+        adapter = CodexAppServer([sys.executable, str(script), 'expired'])
+        observed = await adapter.observe_turn('known-chat', self.root, 'wanted-turn')
+        self.assertEqual(observed.status, 'failed')
+        self.assertNotIn('private detail', observed.reason)
